@@ -172,6 +172,11 @@ def _json_safe(obj: Any) -> Any:
     非有限浮点（NaN / Infinity / -Infinity）统一转 None：这些是非标准 JSON 常量，
     orjson、Rust serde_json 等严格解析器会拒绝，跨语言共享时必须消除。
     """
+    # ndarray.tolist() 的数值热路径。精确匹配，避免截获 np.float64 等子类。
+    if type(obj) is float:
+        return obj if math.isfinite(obj) else None
+    if type(obj) is str or type(obj) is int:
+        return obj
     if isinstance(obj, np.ndarray):
         return [_json_safe(x) for x in obj.tolist()]
     if isinstance(obj, np.generic):
@@ -506,6 +511,7 @@ class BacktestResult:
         ``recent_abs_return``、``recent_alpha_return`` 和
         ``recent_alpha_max_drawdown`` 为准。``full=False`` 不计算也不输出这两项。
         """
+        # 曲线和分布等数组留给最后一次 _json_safe 统一展开，避免再复制整棵列表。
         out: dict[str, Any] = {
             "start_date": self.start_date,
             "end_date": self.end_date,
@@ -514,33 +520,33 @@ class BacktestResult:
             "yearly_days": self.yearly_days,
             "dates": [pd.Timestamp(d).isoformat() for d in self.dates],
             "year_starts": [pd.Timestamp(d).isoformat() for d in self.year_starts],
-            "curves": {k: _json_safe(c) for k, c in self.curves.items()},
+            "curves": self.curves,
             "return_dist": {
-                "values_pct": _json_safe(self.return_dist.values_pct),
-                "mean_pct": _json_safe(self.return_dist.mean_pct),
-                "std_pct": _json_safe(self.return_dist.std_pct),
+                "values_pct": self.return_dist.values_pct,
+                "mean_pct": self.return_dist.mean_pct,
+                "std_pct": self.return_dist.std_pct,
             },
             "monthly": {
                 "years": self.monthly.years,
                 "months": self.monthly.months,
-                "z": _json_safe(self.monthly.z),
-                "text": _json_safe(self.monthly.text),
-                "month_win_rate": _json_safe(self.monthly.month_win_rate),
-                "year_win_rate": _json_safe(self.monthly.year_win_rate),
+                "z": self.monthly.z,
+                "text": self.monthly.text,
+                "month_win_rate": self.monthly.month_win_rate,
+                "year_win_rate": self.monthly.year_win_rate,
             },
             "symbol_returns": {
                 "symbols": self.symbol_returns.symbols,
-                "values": _json_safe(self.symbol_returns.values),
+                "values": self.symbol_returns.values,
             },
             "pairs_dist": {
-                "pnl_pct": {k: _json_safe(v) for k, v in self.pairs_dist.pnl_pct.items()},
-                "holds": {k: _json_safe(v) for k, v in self.pairs_dist.holds.items()},
+                "pnl_pct": self.pairs_dist.pnl_pct,
+                "holds": self.pairs_dist.holds,
             },
             "stats": _json_safe(self.stats),
             "stats_by_side": _json_safe(self.stats_by_side),
         }
         if full:
-            out["curves_voladj"] = {k: _json_safe(c) for k, c in self.curves_voladj.items()}
+            out["curves_voladj"] = self.curves_voladj
             out["drawdowns"] = _json_safe(self.drawdowns)
             out["key_trades"] = {
                 "best": {str(y): _json_safe(rows) for y, rows in self.key_trades.best.items()},
@@ -550,15 +556,15 @@ class BacktestResult:
             out["verdict_recent"] = _json_safe(self.verdict_recent)
             out["yearly_returns"] = {
                 "years": self.yearly_returns.years,
-                "abs_returns": _json_safe(self.yearly_returns.abs_returns),
-                "alpha_returns": _json_safe(self.yearly_returns.alpha_returns),
+                "abs_returns": self.yearly_returns.abs_returns,
+                "alpha_returns": self.yearly_returns.alpha_returns,
             }
             out["rolling"] = {
                 "window": self.rolling.window,
                 "edt": [pd.Timestamp(d).isoformat() for d in self.rolling.edt],
-                "sharpe": _json_safe(self.rolling.sharpe),
-                "annual_return": _json_safe(self.rolling.annual_return),
-                "annual_vol": _json_safe(self.rolling.annual_vol),
+                "sharpe": self.rolling.sharpe,
+                "annual_return": self.rolling.annual_return,
+                "annual_vol": self.rolling.annual_vol,
             }
             out["segment_comparison"] = _json_safe(self.segment_comparison)
         return _json_safe(out)
