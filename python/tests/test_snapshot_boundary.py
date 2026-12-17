@@ -79,6 +79,9 @@ def test_nested_snapshot_is_read_only_and_export_is_detached(wb):
     with pytest.raises(TypeError):
         result.verdict["is_good"] = False
     exported = result.to_dict(full=True)
+    exported["curves"]["多空"]["daily"].clear()
+    exported["curves_voladj"]["多空"]["cum"].clear()
+    exported["pairs_dist"]["holds"].clear()
     exported["monthly"]["years"].clear()
     exported["stats"].clear()
     assert result.to_dict(full=True) == before

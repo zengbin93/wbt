@@ -4,6 +4,7 @@ import json
 
 import msgpack
 import numpy as np
+import pandas as pd
 import pytest
 
 import wbt
@@ -42,6 +43,32 @@ def test_json_safe_coerces_non_finite() -> None:
     assert _json_safe(True) is True
 
 
+def test_json_safe_preserves_nested_scalar_types_and_precision() -> None:
+    class FloatSubclass(float):
+        pass
+
+    precise = 1.0000000000000002
+    subclass = FloatSubclass(precise)
+    payload = _json_safe(
+        {
+            "values": (precise, np.float64(precise), np.float32(1.5), subclass, FloatSubclass("inf")),
+            "array": np.array([[-0.0, np.nan], [np.inf, -np.inf]]),
+            "metadata": [True, np.bool_(False), 1, np.int64(2), pd.Timestamp("2024-01-01")],
+        }
+    )
+    assert payload["values"][3] is subclass
+    assert type(payload["values"][1]) is float
+    assert np.signbit(payload["array"][0][0])
+    wbt.assert_payload_equal(
+        json.loads(json.dumps(payload, allow_nan=False)),
+        {
+            "values": [precise, precise, 1.5, precise, None],
+            "array": [[-0.0, None], [None, None]],
+            "metadata": [True, False, 1, 2, "2024-01-01T00:00:00"],
+        },
+    )
+
+
 # ---------------------------------------------------------------------------
 # JSON / MessagePack 共用 wire envelope：严格类型一致性
 # ---------------------------------------------------------------------------
@@ -75,6 +102,18 @@ def test_json_and_msgpack_roundtrip_preserve_normalized_payload_types(
     msgpack_payload = wbt.load_msgpack(msgpack_path)
     wbt.assert_payload_equal(json_payload, msgpack_payload)
     assert json_payload["stats"]["wire_contract"]["nested"] == [None, {"positive": None, "negative": None}]
+
+
+@pytest.mark.parametrize("encode", [wbt.to_json, wbt.to_msgpack])
+def test_export_rejects_non_string_keys_from_custom_result(result, encode) -> None:
+    class CustomResult:
+        def to_dict(self, *, full):
+            payload = result.to_dict(full=full)
+            payload["stats"][1] = 1.5
+            return payload
+
+    with pytest.raises(TypeError, match=r"object key at payload\.stats must be a string"):
+        encode(CustomResult(), full=False)
 
 
 def test_payload_comparison_rejects_equal_but_different_types() -> None:
