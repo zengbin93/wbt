@@ -1,28 +1,23 @@
 use crate::core::errors::WbtError;
 use crate::core::report::SymbolsReport;
-use crate::core::trade_dir::{TradeAction, TradeDir};
+use crate::core::trade_dir::TradeAction;
 use chrono::Datelike;
 use polars::prelude::*;
 use rayon::prelude::*;
 
-/// Sparse day-index array capacity (~164 years from epoch)
-const DAY_INDEX_CAPACITY: usize = 60_000;
-/// Offset to shift days-since-epoch into non-negative index space
-const DAY_INDEX_OFFSET: i64 = 10_000;
-
-#[inline(always)]
-fn dt_val_to_secs(dt_val: i64, tu: TimeUnit) -> i64 {
+#[inline]
+pub(crate) fn ticks_per_day(tu: TimeUnit) -> i64 {
     match tu {
-        TimeUnit::Nanoseconds => dt_val / 1_000_000_000,
-        TimeUnit::Microseconds => dt_val / 1_000_000,
-        TimeUnit::Milliseconds => dt_val / 1_000,
+        TimeUnit::Nanoseconds => 86_400_000_000_000,
+        TimeUnit::Microseconds => 86_400_000_000,
+        TimeUnit::Milliseconds => 86_400_000,
     }
 }
 
 /// 极速纳秒/微秒/毫秒时间戳 -> 整数 YYYYMMDD 的转换 (仅用于冷路径)
 #[inline(always)]
 pub fn dt_to_date_key_fast(dt_val: i64, tu: TimeUnit) -> i32 {
-    let secs = dt_val_to_secs(dt_val, tu);
+    let secs = i64::from(dt_to_days_since_epoch(dt_val, tu)) * 86400;
     let dt = chrono::DateTime::from_timestamp(secs, 0)
         .unwrap_or_default()
         .naive_utc();
@@ -33,7 +28,7 @@ pub fn dt_to_date_key_fast(dt_val: i64, tu: TimeUnit) -> i32 {
 /// 极速计算距离 1970-01-01 的绝对天数（用于日边界检测和数组全量映射 O(1)）
 #[inline(always)]
 pub fn dt_to_days_since_epoch(dt_val: i64, tu: TimeUnit) -> i32 {
-    (dt_val_to_secs(dt_val, tu) / 86400) as i32
+    dt_val.div_euclid(ticks_per_day(tu)) as i32
 }
 
 /// 内联聚合的每日组合收益与等权基准数据
@@ -87,15 +82,17 @@ pub struct DailysSoA {
 impl DailysSoA {
     /// 按需构建 DataFrame（仅在 Python 端调用 .dailys() 时触发）
     pub fn to_dataframe(&self) -> Result<DataFrame, WbtError> {
-        let sym_strs: Vec<&str> = self
-            .sym_ids
+        self.rows(0, self.sym_ids.len())
+    }
+
+    pub(super) fn rows(&self, lo: usize, hi: usize) -> Result<DataFrame, WbtError> {
+        let sym_strs: Vec<&str> = self.sym_ids[lo..hi]
             .iter()
             .map(|&id| self.symbol_dict[id as usize].as_str())
             .collect();
         let sym_series = Series::new("symbol".into(), &sym_strs);
 
-        let date_as_days: Vec<i32> = self
-            .date_ticks
+        let date_as_days: Vec<i32> = self.date_ticks[lo..hi]
             .iter()
             .map(|&ticks| dt_to_days_since_epoch(ticks, self.time_unit))
             .collect();
@@ -106,19 +103,19 @@ impl DailysSoA {
         Ok(DataFrame::new_infer_height(vec![
             sym_series.into_column(),
             date_series.into_column(),
-            Series::new("n1b".into(), &self.n1b).into_column(),
-            Series::new("edge".into(), &self.edge).into_column(),
-            Series::new("return".into(), &self.ret).into_column(),
-            Series::new("cost".into(), &self.cost).into_column(),
-            Series::new("turnover".into(), &self.turnover).into_column(),
-            Series::new("long_edge".into(), &self.long_edge).into_column(),
-            Series::new("short_edge".into(), &self.short_edge).into_column(),
-            Series::new("long_cost".into(), &self.long_cost).into_column(),
-            Series::new("short_cost".into(), &self.short_cost).into_column(),
-            Series::new("long_turnover".into(), &self.long_turnover).into_column(),
-            Series::new("short_turnover".into(), &self.short_turnover).into_column(),
-            Series::new("long_return".into(), &self.long_return).into_column(),
-            Series::new("short_return".into(), &self.short_return).into_column(),
+            Series::new("n1b".into(), &self.n1b[lo..hi]).into_column(),
+            Series::new("edge".into(), &self.edge[lo..hi]).into_column(),
+            Series::new("return".into(), &self.ret[lo..hi]).into_column(),
+            Series::new("cost".into(), &self.cost[lo..hi]).into_column(),
+            Series::new("turnover".into(), &self.turnover[lo..hi]).into_column(),
+            Series::new("long_edge".into(), &self.long_edge[lo..hi]).into_column(),
+            Series::new("short_edge".into(), &self.short_edge[lo..hi]).into_column(),
+            Series::new("long_cost".into(), &self.long_cost[lo..hi]).into_column(),
+            Series::new("short_cost".into(), &self.short_cost[lo..hi]).into_column(),
+            Series::new("long_turnover".into(), &self.long_turnover[lo..hi]).into_column(),
+            Series::new("short_turnover".into(), &self.short_turnover[lo..hi]).into_column(),
+            Series::new("long_return".into(), &self.long_return[lo..hi]).into_column(),
+            Series::new("short_return".into(), &self.short_return[lo..hi]).into_column(),
         ])?)
     }
 }
@@ -142,65 +139,76 @@ pub struct PairsSoA {
 impl PairsSoA {
     /// 按需构建 DataFrame（仅在 Python 端调用 .pairs() 时触发）
     pub fn to_dataframe(&self) -> Result<DataFrame, WbtError> {
-        use chrono::DateTime;
-        let mut hold_days = Vec::with_capacity(self.open_dts.len());
-        for (open_dt, close_dt) in self.open_dts.iter().zip(self.close_dts.iter()) {
-            let (o_secs, o_nano, c_secs, c_nano) = match self.time_unit {
-                TimeUnit::Milliseconds => (
-                    open_dt / 1000,
-                    (*open_dt % 1000) as u32 * 1_000_000,
-                    close_dt / 1000,
-                    (*close_dt % 1000) as u32 * 1_000_000,
-                ),
-                TimeUnit::Microseconds => (
-                    open_dt / 1000000,
-                    (*open_dt % 1000000) as u32 * 1000,
-                    close_dt / 1000000,
-                    (*close_dt % 1000000) as u32 * 1000,
-                ),
-                TimeUnit::Nanoseconds => (
-                    open_dt / 1_000_000_000,
-                    (*open_dt % 1_000_000_000) as u32,
-                    close_dt / 1_000_000_000,
-                    (*close_dt % 1_000_000_000) as u32,
-                ),
-            };
-            let o_dt = DateTime::from_timestamp(o_secs, o_nano).unwrap_or_default();
-            let c_dt = DateTime::from_timestamp(c_secs, c_nano).unwrap_or_default();
-            hold_days.push((c_dt - o_dt).num_days());
-        }
-        let sym_strs: Vec<&str> = self
-            .sym_ids
+        self.rows(0, self.sym_ids.len())
+    }
+
+    pub(super) fn rows(&self, lo: usize, hi: usize) -> Result<DataFrame, WbtError> {
+        // Elapsed whole days, not calendar boundaries. Widen before subtracting
+        // because the endpoints can straddle the entire nanosecond range.
+        let day = i128::from(ticks_per_day(self.time_unit));
+        let hold_days: Vec<i64> = self.open_dts[lo..hi]
+            .iter()
+            .zip(&self.close_dts[lo..hi])
+            .map(|(&open, &close)| ((i128::from(close) - i128::from(open)) / day) as i64)
+            .collect();
+        let sym_strs: Vec<&str> = self.sym_ids[lo..hi]
             .iter()
             .map(|&id| self.symbol_dict[id as usize].as_str())
             .collect();
         let sym_series = Series::new("symbol".into(), &sym_strs);
 
-        let open_dt_series = Series::new("开仓时间".into(), &self.open_dts)
+        let open_dt_series = Series::new("开仓时间".into(), &self.open_dts[lo..hi])
             .cast(&DataType::Datetime(self.time_unit, None))
             .map_err(WbtError::Polars)?;
-        let close_dt_series = Series::new("平仓时间".into(), &self.close_dts)
+        let close_dt_series = Series::new("平仓时间".into(), &self.close_dts[lo..hi])
             .cast(&DataType::Datetime(self.time_unit, None))
             .map_err(WbtError::Polars)?;
 
         Ok(DataFrame::new_infer_height(vec![
             sym_series.into_column(),
-            Series::new("交易方向".into(), &self.dirs).into_column(),
+            Series::new("交易方向".into(), &self.dirs[lo..hi]).into_column(),
             open_dt_series.into_column(),
             close_dt_series.into_column(),
-            Series::new("开仓价格".into(), &self.open_prices).into_column(),
-            Series::new("平仓价格".into(), &self.close_prices).into_column(),
-            Series::new("持仓K线数".into(), &self.hold_bars).into_column(),
-            Series::new("事件序列".into(), &self.event_seqs).into_column(),
-            Series::new("盈亏比例".into(), &self.profit_bps).into_column(),
-            Series::new("持仓数量".into(), &self.counts).into_column(),
+            Series::new("开仓价格".into(), &self.open_prices[lo..hi]).into_column(),
+            Series::new("平仓价格".into(), &self.close_prices[lo..hi]).into_column(),
+            Series::new("持仓K线数".into(), &self.hold_bars[lo..hi]).into_column(),
+            Series::new("事件序列".into(), &self.event_seqs[lo..hi]).into_column(),
+            Series::new("盈亏比例".into(), &self.profit_bps[lo..hi]).into_column(),
+            Series::new("持仓数量".into(), &self.counts[lo..hi]).into_column(),
             Series::new("持仓天数".into(), &hold_days).into_column(),
         ])?)
     }
 }
 
 /// 单个品种产出的局部 Data Struct of Arrays
+#[derive(Default)]
+struct WeightCounts {
+    rows: u64,
+    long: u64,
+    short: u64,
+}
+
+impl WeightCounts {
+    fn add(&mut self, weight: f64) {
+        self.rows += 1;
+        self.long += u64::from(weight > 0.0);
+        self.short += u64::from(weight < 0.0);
+    }
+}
+
+#[derive(Default)]
+struct PortfolioDay {
+    weights: WeightCounts,
+    active: usize,
+    net: f64,
+    benchmark: f64,
+    long: f64,
+    short: f64,
+}
+
 struct SymbolDailysSoA {
+    // The first bar is a weight observation even when it has no return.
+    weights: Vec<(i32, WeightCounts)>,
     pub date_ticks: Vec<i64>,
     pub n1b: Vec<f64>,
     pub edge: Vec<f64>,
@@ -220,6 +228,7 @@ struct SymbolDailysSoA {
 impl SymbolDailysSoA {
     fn new(cap: usize) -> Self {
         Self {
+            weights: Vec::with_capacity(cap),
             date_ticks: Vec::with_capacity(cap),
             n1b: Vec::with_capacity(cap),
             edge: Vec::with_capacity(cap),
@@ -308,7 +317,6 @@ struct SymbolPairsSoA {
     pub event_seqs: Vec<&'static str>,
     pub profit_bps: Vec<f64>,
     pub counts: Vec<i64>,
-    pub dirs_enum: Vec<TradeDir>,
 }
 
 impl SymbolPairsSoA {
@@ -323,7 +331,6 @@ impl SymbolPairsSoA {
             event_seqs: Vec::with_capacity(cap),
             profit_bps: Vec::with_capacity(cap),
             counts: Vec::with_capacity(cap),
-            dirs_enum: Vec::with_capacity(cap),
         }
     }
 }
@@ -439,31 +446,38 @@ impl PairsBuilder {
 
 pub struct NativeEngine;
 
+pub(super) type EngineTables = (
+    Vec<SymbolsReport>,
+    DailysSoA,
+    PairsSoA,
+    DailyTotals,
+    Vec<String>,
+);
+
+pub(super) struct EngineOutput {
+    pub tables: EngineTables,
+    pub directions: (Vec<f64>, Vec<f64>),
+}
+
 impl NativeEngine {
-    #[allow(clippy::type_complexity)]
     pub fn process_all(
         dfw: &DataFrame,
         symbols: &[String],
         digits: i64,
         fee_rate: f64,
         weight_type_is_ts: bool,
-    ) -> Result<
-        (
-            Vec<SymbolsReport>,
-            DailysSoA,
-            PairsSoA,
-            DailyTotals,
-            Vec<String>,
-        ),
-        WbtError,
-    > {
-        let mut order_map: hashbrown::HashMap<&str, u32> =
-            hashbrown::HashMap::with_capacity(symbols.len());
-        let mut symbol_dict = Vec::with_capacity(symbols.len());
-        for (idx, sym) in symbols.iter().enumerate() {
-            order_map.insert(sym.as_str(), idx as u32);
-            symbol_dict.push(sym.clone());
-        }
+    ) -> Result<EngineTables, WbtError> {
+        Ok(Self::process_portfolio(dfw, symbols, digits, fee_rate, weight_type_is_ts)?.tables)
+    }
+
+    pub(super) fn process_portfolio(
+        dfw: &DataFrame,
+        symbols: &[String],
+        digits: i64,
+        fee_rate: f64,
+        weight_type_is_ts: bool,
+    ) -> Result<EngineOutput, WbtError> {
+        let symbol_dict = symbols.to_vec();
 
         let dt_col = dfw.column("dt")?.as_materialized_series().datetime()?;
         let time_unit = dt_col.time_unit();
@@ -542,143 +556,92 @@ impl NativeEngine {
         let mut dailys_builder = DailysBuilder::with_capacity(total_dailys);
         let mut pairs_builder = PairsBuilder::with_capacity(total_pairs);
 
-        let mut global_sum_by_day = vec![0.0f64; DAY_INDEX_CAPACITY];
-        let mut global_n1b_by_day = vec![0.0f64; DAY_INDEX_CAPACITY];
-        let mut global_active_by_day = vec![0u32; DAY_INDEX_CAPACITY];
-        let mut global_long_count_by_day = vec![0u64; DAY_INDEX_CAPACITY];
-        let mut global_short_count_by_day = vec![0u64; DAY_INDEX_CAPACITY];
-        let mut global_weight_rows_by_day = vec![0u64; DAY_INDEX_CAPACITY];
-        let mut min_abs_day = 50000i32;
-        let mut max_abs_day = -(DAY_INDEX_OFFSET as i32);
-        let mut total_long_count = 0u64;
-        let mut total_short_count = 0u64;
-        let mut total_weight_rows = 0u64;
-
+        // One slot per observed date. Merge symbol runs in input dictionary order
+        // (not hash or Rayon completion order), preserving floating-point sums.
+        let mut days = hashbrown::HashMap::<i32, PortfolioDay>::new();
         let mut reports = Vec::with_capacity(symbol_dict.len());
-
         for (sym_id, d, p) in processed {
-            let n_daily = d.date_ticks.len();
+            if p.profit_bps.iter().any(|x| !x.is_finite()) {
+                return Err(WbtError::InvalidInput("non-finite trade return".into()));
+            }
             dailys_builder.extend(sym_id, &d);
-
-            for i in 0..n_daily {
-                let ticks = d.date_ticks[i];
-                let ret = d.ret[i];
-                let n1b_val = d.n1b[i];
-
-                let abs_day = dt_to_days_since_epoch(ticks, time_unit);
-                let idx_signed = abs_day as i64 + DAY_INDEX_OFFSET;
-                if idx_signed >= 0 && (idx_signed as usize) < DAY_INDEX_CAPACITY {
-                    let idx = idx_signed as usize;
-                    global_sum_by_day[idx] += ret;
-                    global_n1b_by_day[idx] += n1b_val;
-                    global_active_by_day[idx] += 1;
-                    if abs_day < min_abs_day {
-                        min_abs_day = abs_day;
-                    }
-                    if abs_day > max_abs_day {
-                        max_abs_day = abs_day;
-                    }
+            pairs_builder.extend(sym_id, &p);
+            for (day, counts) in d.weights {
+                let w = &mut days.entry(day).or_default().weights;
+                w.rows += counts.rows;
+                w.long += counts.long;
+                w.short += counts.short;
+            }
+            for (i, &tick) in d.date_ticks.iter().enumerate() {
+                let day = days
+                    .entry(dt_to_days_since_epoch(tick, time_unit))
+                    .or_default();
+                day.net += d.ret[i];
+                day.benchmark += d.n1b[i];
+                day.long += d.long_return[i];
+                day.short += d.short_return[i];
+                day.active += 1;
+                if !day.net.is_finite()
+                    || !day.benchmark.is_finite()
+                    || !day.long.is_finite()
+                    || !day.short.is_finite()
+                {
+                    return Err(WbtError::InvalidInput(
+                        "non-finite daily return or cost".into(),
+                    ));
                 }
             }
-
-            pairs_builder.extend(sym_id, &p);
-
             reports.push(SymbolsReport {
                 symbol: symbol_dict[sym_id as usize].clone(),
                 daily: DataFrame::empty(),
                 pair: DataFrame::empty(),
             });
         }
-
-        // --- O(N) 一次性日均收敛提取 + n1b 基准收益 ---
-        let cap = (max_abs_day - min_abs_day + 1).max(0) as usize;
+        let mut days: Vec<_> = days.into_iter().collect();
+        days.sort_unstable_by_key(|&(day, _)| day);
+        let cap = days.len();
         let mut out_date_keys = Vec::with_capacity(cap);
         let mut out_totals = Vec::with_capacity(cap);
         let mut out_n1b = Vec::with_capacity(cap);
         let mut out_strategy_means = Vec::with_capacity(cap);
         let mut out_benchmark_means = Vec::with_capacity(cap);
-
-        let mut min_wt_day = i32::MAX;
-        let mut max_wt_day = i32::MIN;
-        for (&w, &dt) in weight_slice.iter().zip(dt_slice.iter()) {
-            total_weight_rows += 1;
-            let abs_day = dt_to_days_since_epoch(dt, time_unit);
-            let idx_signed = abs_day as i64 + DAY_INDEX_OFFSET;
-            if idx_signed >= 0 && (idx_signed as usize) < DAY_INDEX_CAPACITY {
-                let idx = idx_signed as usize;
-                global_weight_rows_by_day[idx] += 1;
-                if w > 0.0 {
-                    total_long_count += 1;
-                    global_long_count_by_day[idx] += 1;
-                } else if w < 0.0 {
-                    total_short_count += 1;
-                    global_short_count_by_day[idx] += 1;
-                }
-                if abs_day < min_wt_day {
-                    min_wt_day = abs_day;
-                }
-                if abs_day > max_wt_day {
-                    max_wt_day = abs_day;
-                }
-            } else if w > 0.0 {
-                total_long_count += 1;
-            } else if w < 0.0 {
-                total_short_count += 1;
-            }
-        }
-
-        if min_abs_day <= max_abs_day {
-            for ad in min_abs_day..=max_abs_day {
-                let idx = ad as usize + DAY_INDEX_OFFSET as usize;
-                let cnt = global_active_by_day[idx];
-                if cnt > 0 {
-                    let raw_sum = global_sum_by_day[idx];
-                    let raw_n1b = global_n1b_by_day[idx];
-                    let d = chrono::DateTime::from_timestamp((ad as i64) * 86400, 0)
-                        .unwrap_or_default()
-                        .naive_utc()
-                        .date();
-                    let date_key = d.year() * 10000 + d.month() as i32 * 100 + d.day() as i32;
-                    let cnt_f = cnt as f64;
-                    let (v, n) = if weight_type_is_ts {
-                        (raw_sum / cnt_f, raw_n1b / cnt_f)
-                    } else {
-                        (raw_sum, raw_n1b)
-                    };
-                    out_date_keys.push(date_key);
-                    out_totals.push(v);
-                    out_n1b.push(n);
-                    out_strategy_means.push(raw_sum / cnt_f);
-                    out_benchmark_means.push(raw_n1b / cnt_f);
-                }
-            }
-        }
-
-        // 独立的每日权重行计数（覆盖所有出现权重的日期；不依赖 symbol-day 聚合）
-        let wt_cap = if min_wt_day <= max_wt_day {
-            (max_wt_day - min_wt_day + 1).max(0) as usize
-        } else {
-            0
-        };
-        let mut wt_dates: Vec<i32> = Vec::with_capacity(wt_cap);
-        let mut wt_long: Vec<u64> = Vec::with_capacity(wt_cap);
-        let mut wt_short: Vec<u64> = Vec::with_capacity(wt_cap);
-        let mut wt_total: Vec<u64> = Vec::with_capacity(wt_cap);
-        if min_wt_day <= max_wt_day {
-            for ad in min_wt_day..=max_wt_day {
-                let idx = ad as usize + DAY_INDEX_OFFSET as usize;
-                let cnt = global_weight_rows_by_day[idx];
-                if cnt > 0 {
-                    let d = chrono::DateTime::from_timestamp((ad as i64) * 86400, 0)
-                        .unwrap_or_default()
-                        .naive_utc()
-                        .date();
-                    let date_key = d.year() * 10000 + d.month() as i32 * 100 + d.day() as i32;
-                    wt_dates.push(date_key);
-                    wt_long.push(global_long_count_by_day[idx]);
-                    wt_short.push(global_short_count_by_day[idx]);
-                    wt_total.push(cnt);
-                }
+        let mut long = Vec::with_capacity(cap);
+        let mut short = Vec::with_capacity(cap);
+        let mut wt_dates = Vec::with_capacity(cap);
+        let mut wt_long = Vec::with_capacity(cap);
+        let mut wt_short = Vec::with_capacity(cap);
+        let mut wt_total = Vec::with_capacity(cap);
+        for (day, data) in days {
+            let date = dt_to_date_key_fast(i64::from(day) * 86_400_000, TimeUnit::Milliseconds);
+            wt_dates.push(date);
+            wt_long.push(data.weights.long);
+            wt_short.push(data.weights.short);
+            wt_total.push(data.weights.rows);
+            if data.active > 0 {
+                let n = data.active as f64;
+                long.push(if weight_type_is_ts {
+                    data.long / n
+                } else {
+                    data.long
+                });
+                short.push(if weight_type_is_ts {
+                    data.short / n
+                } else {
+                    data.short
+                });
+                out_date_keys.push(date);
+                out_totals.push(if weight_type_is_ts {
+                    data.net / n
+                } else {
+                    data.net
+                });
+                out_n1b.push(if weight_type_is_ts {
+                    data.benchmark / n
+                } else {
+                    data.benchmark
+                });
+                out_strategy_means.push(data.net / n);
+                out_benchmark_means.push(data.benchmark / n);
             }
         }
 
@@ -696,9 +659,9 @@ impl NativeEngine {
             date_keys: out_date_keys,
             totals: out_totals,
             n1b_totals: out_n1b,
-            long_count: total_long_count,
-            short_count: total_short_count,
-            total_weight_rows,
+            long_count: wt_long.iter().sum(),
+            short_count: wt_short.iter().sum(),
+            total_weight_rows: weight_slice.len() as u64,
             weight_count_dates: wt_dates,
             long_count_per_day: wt_long,
             short_count_per_day: wt_short,
@@ -742,7 +705,10 @@ impl NativeEngine {
             symbol_dict: symbol_dict.clone(),
         };
 
-        Ok((reports, dailys_soa, pairs_soa, daily_totals, symbol_dict))
+        Ok(EngineOutput {
+            tables: (reports, dailys_soa, pairs_soa, daily_totals, symbol_dict),
+            directions: (long, short),
+        })
     }
 
     /// 核心游标流向量引擎
@@ -756,7 +722,19 @@ impl NativeEngine {
         tu: TimeUnit,
     ) -> (SymbolDailysSoA, SymbolPairsSoA) {
         let n = dt_slice.len();
-        let mut d = SymbolDailysSoA::new(n / 2);
+        let span = if n == 0 {
+            0
+        } else {
+            (dt_to_days_since_epoch(dt_slice[n - 1], tu) - dt_to_days_since_epoch(dt_slice[0], tu)
+                + 1) as usize
+        };
+        let mut d = SymbolDailysSoA::new(n.min(span));
+        if n > 0 {
+            let mut first = WeightCounts::default();
+            first.add(w_slice[0]);
+            d.weights
+                .push((dt_to_days_since_epoch(dt_slice[0], tu), first));
+        }
         let mut p = SymbolPairsSoA::new(n / 10);
         if n <= 1 {
             return (d, p);
@@ -848,6 +826,10 @@ impl NativeEngine {
 
             let curr_date_key = dt_to_days_since_epoch(dt, tu);
 
+            if d.weights.last().unwrap().0 != curr_date_key {
+                d.weights.push((curr_date_key, WeightCounts::default()));
+            }
+            d.weights.last_mut().unwrap().1.add(weight);
             if active_date_key != Some(curr_date_key) {
                 if active_date_key.is_some() {
                     d.date_ticks.push(active_dt_ticks);
@@ -1077,11 +1059,6 @@ impl NativeEngine {
             let event_seq = lot_act.get_event_seq(close_action);
 
             p.dirs.push(if is_long { "多头" } else { "空头" });
-            p.dirs_enum.push(if is_long {
-                TradeDir::Long
-            } else {
-                TradeDir::Short
-            });
             p.open_dts.push(lot_dt);
             p.close_dts.push(close_dt);
             p.open_prices.push(lot_px);

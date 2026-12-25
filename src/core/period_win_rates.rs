@@ -156,8 +156,26 @@ fn year_win_rate(date_keys: &[i32], returns: &[f64], yearly_days: i64) -> f64 {
 // ---------------------------------------------------------------------------
 
 pub fn period_win_rates(date_keys: &[i32], returns: &[f64], yearly_days: i64) -> PeriodWinRates {
+    try_period_win_rates(date_keys, returns, yearly_days).unwrap_or_default()
+}
+
+/// Checked counterpart for callers that need to distinguish malformed inputs
+/// from an empty sample (the legacy API returns zero rates for either).
+pub fn try_period_win_rates(
+    date_keys: &[i32],
+    returns: &[f64],
+    yearly_days: i64,
+) -> Result<PeriodWinRates, super::errors::WbtError> {
+    if date_keys.len() != returns.len()
+        || yearly_days <= 0
+        || returns.iter().any(|v| !v.is_finite())
+    {
+        return Err(super::errors::WbtError::InvalidInput(
+            "expected aligned finite returns and positive yearly_days".into(),
+        ));
+    }
     if date_keys.is_empty() {
-        return PeriodWinRates::default();
+        return Ok(PeriodWinRates::default());
     }
 
     let rate = |wins: usize, total: usize| -> f64 {
@@ -172,12 +190,12 @@ pub fn period_win_rates(date_keys: &[i32], returns: &[f64], yearly_days: i64) ->
     let (mw, mt) = period_win_count(date_keys, returns, month_key);
     let (qw, qt) = period_win_count(date_keys, returns, quarter_key);
 
-    PeriodWinRates {
+    Ok(PeriodWinRates {
         week: rate(ww, wt),
         month: rate(mw, mt),
         quarter: rate(qw, qt),
         year: year_win_rate(date_keys, returns, yearly_days),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +207,16 @@ mod tests {
     use super::*;
 
     // --- empty input ---
+    #[test]
+    fn mismatched_lengths_are_not_indexed() {
+        let dates = [20250101, 20250102];
+        assert!(try_period_win_rates(&dates, &[0.01], 252).is_err());
+        assert_eq!(
+            period_win_rates(&dates, &[0.01], 252),
+            PeriodWinRates::default()
+        );
+    }
+
     #[test]
     fn empty_input_returns_default() {
         let result = period_win_rates(&[], &[], 252);

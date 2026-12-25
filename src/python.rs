@@ -135,15 +135,77 @@ impl PyWeightBacktest {
     ) -> PyResult<Self> {
         let weight_type = parse_weight_type(weight_type)?;
         let data = data.as_bytes();
-        let df = pyarrow_to_df(data)?;
-
-        let mut inner = WeightBacktest::new(df, digits, fee_rate).map_err(input_error_to_py)?;
         py.detach(|| {
+            let df = pyarrow_to_df(data)?;
+            let mut inner = WeightBacktest::new(df, digits, fee_rate).map_err(input_error_to_py)?;
             inner
                 .backtest(n_jobs, weight_type, yearly_days)
-                .map_err(|e| PyException::new_err(e.to_string()))
-        })?;
-        Ok(Self { inner })
+                .map_err(input_error_to_py)?;
+            Ok(Self { inner })
+        })
+    }
+
+    fn _symbol_rows<'py>(
+        &self,
+        py: Python<'py>,
+        symbol: &str,
+        pairs: bool,
+        prefetch: bool,
+    ) -> PyResult<(usize, Option<String>, Bound<'py, PyBytes>)> {
+        let (offset, next, frame) = self
+            .inner
+            .symbol_page(symbol, pairs, prefetch)
+            .map_err(input_error_to_py)?;
+        Ok((
+            offset,
+            next.map(str::to_owned),
+            PyBytes::new(py, &df_to_pyarrow(&frame)?),
+        ))
+    }
+
+    fn _result_curves<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let df = self.inner.result_curves().map_err(input_error_to_py)?;
+        Ok(PyBytes::new(py, &df_to_pyarrow(&df)?))
+    }
+
+    fn _symbol_returns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let df = self.inner.symbol_returns().map_err(input_error_to_py)?;
+        Ok(PyBytes::new(py, &df_to_pyarrow(&df)?))
+    }
+    fn _pair_distribution<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let df = self.inner.pair_distribution().map_err(input_error_to_py)?;
+        Ok(PyBytes::new(py, &df_to_pyarrow(&df)?))
+    }
+
+    fn _rolling_metrics<'py>(
+        &self,
+        py: Python<'py>,
+        window: u32,
+        skip: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let report = self
+            .inner
+            .report()
+            .ok_or_else(|| PyException::new_err("Report not found"))?;
+        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let days: Vec<i32> = report
+            .daily_totals
+            .date_keys
+            .iter()
+            .map(|&key| (crate::core::utils::date_key_to_naive_date(key) - epoch).num_days() as i32)
+            .collect();
+        let df = py
+            .detach(|| {
+                crate::core::daily_performance::rolling_metrics(
+                    &report.daily_totals.totals,
+                    &days,
+                    i64::from(window),
+                    skip,
+                    self.inner.yearly_days(),
+                )
+            })
+            .map_err(|e| PyException::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &df_to_pyarrow(&df)?))
     }
 
     fn config(&self) -> (i64, f64, String, usize) {
@@ -306,15 +368,15 @@ impl PyWeightBacktest {
         weight_type: &str,
         yearly_days: usize,
     ) -> PyResult<Self> {
-        let weight_type_enum = parse_weight_type(weight_type)?;
-        let mut inner =
-            WeightBacktest::from_file(path, digits, fee_rate).map_err(input_error_to_py)?;
+        let weight_type = parse_weight_type(weight_type)?;
         py.detach(|| {
+            let mut inner =
+                WeightBacktest::from_file(path, digits, fee_rate).map_err(input_error_to_py)?;
             inner
-                .backtest(n_jobs, weight_type_enum, yearly_days)
-                .map_err(|e| PyException::new_err(e.to_string()))
-        })?;
-        Ok(Self { inner })
+                .backtest(n_jobs, weight_type, yearly_days)
+                .map_err(input_error_to_py)?;
+            Ok(Self { inner })
+        })
     }
 
     #[pyo3(text_signature = "($self)")]
@@ -353,7 +415,7 @@ impl PyWeightBacktest {
         let map = self
             .inner
             .segment_stats(sdt, edt, kind)
-            .map_err(|e| PyException::new_err(e.to_string()))?;
+            .map_err(input_error_to_py)?;
         hashmap_to_pydict(py, &map)
     }
 
@@ -412,7 +474,7 @@ pub fn daily_performance<'py>(
         .as_slice()
         .map_err(|e| PyException::new_err(e.to_string()))?;
     let dp = crate::core::daily_performance::daily_performance(daily_returns, yearly_days)
-        .map_err(|e| PyException::new_err(e.to_string()))?;
+        .map_err(input_error_to_py)?;
 
     let py_dict = PyDict::new(py);
 
@@ -462,6 +524,11 @@ pub fn top_drawdowns<'py>(
     let dt_col = df_in
         .column("date")
         .map_err(|e| PyException::new_err(format!("missing 'date' column: {e}")))?;
+    if dt_col.null_count() > 0 || df_in.column("returns").is_ok_and(|r| r.null_count() > 0) {
+        return Err(PyValueError::new_err(
+            "date and returns must not contain null values",
+        ));
+    }
     let dt_type = dt_col.dtype();
     let dates: Vec<chrono::NaiveDate> = match dt_type {
         DataType::Datetime(_, _) => dt_col
@@ -493,7 +560,7 @@ pub fn top_drawdowns<'py>(
         .collect();
 
     let df_out = crate::core::top_drawdowns::top_drawdowns(&returns_vec, &dates, Some(top))
-        .map_err(|e| PyException::new_err(e.to_string()))?;
+        .map_err(input_error_to_py)?;
     let bytes = df_to_pyarrow(&df_out)?;
     Ok(PyBytes::new(py, &bytes))
 }
@@ -572,7 +639,7 @@ pub fn rolling_daily_performance<'py>(
 
     // Null returns are converted to NaN here; the Rust core then maps NaN → 0,
     // matching czsc's `df[ret_col].fillna(0)` behavior. This intentionally diverges
-    // from `top_drawdowns`, which rejects nulls via `into_no_null_iter`.
+    // from `top_drawdowns`, which explicitly rejects nulls.
     let returns: Vec<f64> = df_in
         .column(ret_col)
         .map_err(|e| PyException::new_err(format!("missing '{ret_col}' column: {e}")))?
@@ -589,7 +656,7 @@ pub fn rolling_daily_performance<'py>(
         min_periods,
         yearly_days,
     )
-    .map_err(|e| PyException::new_err(e.to_string()))?;
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let bytes = df_to_pyarrow(&df_out)?;
     Ok(PyBytes::new(py, &bytes))
 }
@@ -606,9 +673,9 @@ pub fn calculate_position_risk<'py>(
     let input = data.as_bytes();
     let bytes = py.detach(|| {
         let frame = pyarrow_to_df(input)?;
-        let mut result = crate::core::position_risk::calculate_position_risk(&frame)
+        let result = crate::core::position_risk::calculate_position_risk(&frame)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
-        df_to_pyarrow(&mut result)
+        df_to_pyarrow(&result)
     })?;
     Ok(PyBytes::new(py, &bytes))
 }
@@ -639,11 +706,11 @@ fn _profile_position_risk<'py>(
         let frame = pyarrow_to_df(input)?;
         let decode = start.elapsed().as_secs_f64();
         let start = std::time::Instant::now();
-        let mut result = crate::core::position_risk::calculate_position_risk(&frame)
+        let result = crate::core::position_risk::calculate_position_risk(&frame)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         let core = start.elapsed().as_secs_f64();
         let start = std::time::Instant::now();
-        let bytes = df_to_pyarrow(&mut result)?;
+        let bytes = df_to_pyarrow(&result)?;
         let encode = start.elapsed().as_secs_f64();
         Ok((bytes, vec![decode, core, encode]))
     })?;

@@ -20,6 +20,7 @@ pub(crate) fn calc_underwater(returns: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn calc_underwater_valley(underwater: &[f64]) -> Option<usize> {
     underwater
         .iter()
@@ -29,6 +30,7 @@ pub(crate) fn calc_underwater_valley(underwater: &[f64]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+#[cfg(test)]
 pub(crate) fn calc_underwater_peak(underwater: &[f64], valley: usize) -> usize {
     underwater
         .iter()
@@ -40,6 +42,7 @@ pub(crate) fn calc_underwater_peak(underwater: &[f64], valley: usize) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 pub(crate) fn calc_underwater_recovery(underwater: &[f64], valley: usize) -> Option<usize> {
     underwater
         .iter()
@@ -102,10 +105,75 @@ impl Default for DailyPerformance {
 // Main entry point
 // ---------------------------------------------------------------------------
 
+/// Shared Welford update: a prefix of squared values loses precision for
+/// nearly constant returns, and can turn zero volatility into a large Sharpe.
+#[inline]
+fn update_moments(mean: &mut f64, m2: &mut f64, i: usize, value: f64) {
+    let delta = value - *mean;
+    *mean += delta / (i as f64 + 1.0);
+    *m2 += delta * (value - *mean);
+}
+
+#[inline]
+fn annual_metrics(mean: f64, m2: f64, n: f64, yd: f64) -> (f64, f64, f64) {
+    let std = (m2 / n).sqrt();
+    let sharpe = if std < f64::EPSILON {
+        0.0
+    } else {
+        mean / std * yd.sqrt()
+    };
+    (
+        (mean * yd).round_to_4_digit(),
+        min_max(sharpe, -5.0, 10.0).round_to_4_digit(),
+        std * yd.sqrt(),
+    )
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn rolling_metrics(
+    returns: &[f64],
+    days: &[i32],
+    window: i64,
+    skip: usize,
+    yd: usize,
+) -> polars::prelude::PolarsResult<polars::prelude::DataFrame> {
+    use polars::prelude::*;
+    let mut start = 0;
+    let mut ann = Vec::new();
+    let mut vol = Vec::new();
+    let mut sharpe = Vec::new();
+    for end in skip..days.len() {
+        while i64::from(days[end] - days[start]) > window {
+            start += 1;
+        }
+        let (mut mean, mut m2) = (0., 0.);
+        for (i, &v) in returns[start..=end].iter().enumerate() {
+            update_moments(&mut mean, &mut m2, i, v);
+        }
+        let (a, s, v) = annual_metrics(mean, m2, (end + 1 - start) as f64, yd as f64);
+        ann.push(a);
+        sharpe.push(s);
+        vol.push(v.round_to_4_digit());
+    }
+    DataFrame::new_infer_height(vec![
+        Series::new("edt".into(), &days[skip.min(days.len())..])
+            .cast(&DataType::Date)?
+            .into_column(),
+        Column::new("年化".into(), ann),
+        Column::new("夏普".into(), sharpe),
+        Column::new("年化波动率".into(), vol),
+    ])
+}
+
 pub fn daily_performance(
     daily_returns: &[f64],
     yearly_days: Option<usize>,
 ) -> Result<DailyPerformance, WbtError> {
+    if yearly_days == Some(0) || daily_returns.iter().any(|x| !x.is_finite()) {
+        return Err(WbtError::InvalidInput(
+            "returns must be finite and yearly_days positive".into(),
+        ));
+    }
     // Preserve the default convention only for empty / genuinely all-zero input.
     // A zero sum or zero variance does not imply zero return, drawdown or coverage.
     if daily_returns.is_empty() || daily_returns.iter().all(|&r| r == 0.0) {
@@ -136,11 +204,7 @@ pub fn daily_performance(
     let mut lr_sum_cum_return = 0.0;
 
     for (i, &daily_return) in daily_returns.iter().enumerate() {
-        let delta = daily_return - mean;
-        mean += delta / (i as f64 + 1.0);
-        let delta2 = daily_return - mean;
-        m2 += delta * delta2;
-
+        update_moments(&mut mean, &mut m2, i, daily_return);
         cum_return += daily_return;
         lr_sum_cum_return += cum_return;
         lr_sum_xy += (i as f64) * cum_return;
@@ -174,6 +238,13 @@ pub fn daily_performance(
         };
     }
 
+    if !cum_return.is_finite()
+        || !m2.is_finite()
+        || !lr_sum_xy.is_finite()
+        || !(mean * yearly_days * 10000.).is_finite()
+    {
+        return Err(WbtError::InvalidInput("daily performance overflow".into()));
+    }
     let lr_sum_x = (total_days - 1.0) * total_days / 2.0;
     let lr_sum_x_squared = (total_days - 1.0) * total_days * (2.0 * total_days - 1.0) / 6.0;
     let lr_denominator = total_days * lr_sum_x_squared - lr_sum_x * lr_sum_x;
@@ -188,16 +259,10 @@ pub fn daily_performance(
     let (max_drawdown, length_adjusted_average_max_drawdown) =
         daily_performance_drawdown(5, daily_returns, yearly_days);
 
-    let variance = m2 / total_days;
-    let std_val = variance.sqrt();
-    // Keep numeric API fields: 0 is the convention for an undefined volatility ratio.
-    let sharpe_ratio = if std_val < f64::EPSILON {
-        0.0
-    } else {
-        mean / std_val * yearly_days.sqrt()
-    };
+    let std_val = (m2 / total_days).sqrt();
+    let (annual_returns, sharpe_ratio, raw_annual_volatility) =
+        annual_metrics(mean, m2, total_days, yearly_days);
     let new_high_ratio = (zero_drawdown_count as f64 / total_days).round_to_4_digit();
-    let annual_returns = (mean * yearly_days).round_to_4_digit();
     let calmar_ratio = if max_drawdown < f64::EPSILON {
         if annual_returns == 0.0 {
             0.0
@@ -229,7 +294,6 @@ pub fn daily_performance(
     let daily_win_probability =
         (daily_profit_loss_ratio * daily_win_rate - (1.0 - daily_win_rate)).round_to_4_digit();
 
-    let raw_annual_volatility = std_val * yearly_days.sqrt();
     let annual_volatility = raw_annual_volatility.round_to_4_digit();
     // Divide before display rounding: a small positive volatility may round to 0.
     let drawdown_risk = if std_val < f64::EPSILON || raw_annual_volatility < f64::EPSILON {
@@ -251,11 +315,10 @@ pub fn daily_performance(
 
     let non_zero_coverage = ((total_days - zero_count as f64) / total_days).round_to_4_digit();
 
-    let sharpe_ratio = (min_max(sharpe_ratio, -5.0, 10.0)).round_to_4_digit();
     let calmar_ratio = (min_max(calmar_ratio, -10.0, 20.0)).round_to_4_digit();
 
     let mut sorted_daily_returns = daily_returns.to_vec();
-    sorted_daily_returns.sort_by(|a, b| a.total_cmp(b));
+    sorted_daily_returns.sort_unstable_by(f64::total_cmp);
 
     let break_even_index = sorted_daily_returns
         .iter()
@@ -301,31 +364,10 @@ pub(crate) fn daily_performance_drawdown(
     daily_returns: &[f64],
     yearly_days: f64,
 ) -> (f64, f64) {
-    let total_days = daily_returns.len();
-    let mut underwater = calc_underwater(daily_returns);
-    let mut top_n_drawdown_days_sum = 0;
-    let mut max_drawdown = 0.0;
-    for _ in 0..top_n_drawdown {
-        let valley = calc_underwater_valley(&underwater);
-        if valley.is_none() {
-            break;
-        }
-        let valley = valley.unwrap();
-        let peak = calc_underwater_peak(&underwater, valley);
-        let recovery = calc_underwater_recovery(&underwater, valley);
-        let drawdown = -underwater[valley];
-        max_drawdown = if max_drawdown > drawdown {
-            max_drawdown
-        } else {
-            drawdown
-        };
-        top_n_drawdown_days_sum += valley.abs_diff(peak);
-        if let Some(recovery) = recovery {
-            underwater[peak..recovery].fill(0.0);
-        } else {
-            underwater[peak..total_days].fill(0.0);
-        }
-    }
+    let underwater = calc_underwater(daily_returns);
+    let spans = super::top_drawdowns::drawdown_spans(&underwater, top_n_drawdown);
+    let max_drawdown = spans.first().map_or(0.0, |s| -underwater[s.1]);
+    let top_n_drawdown_days_sum: usize = spans.iter().map(|&(peak, valley, _)| valley - peak).sum();
     let length_adjusted_average_max_drawdown =
         top_n_drawdown_days_sum as f64 / top_n_drawdown as f64 / yearly_days;
     (max_drawdown, length_adjusted_average_max_drawdown)

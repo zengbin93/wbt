@@ -112,10 +112,23 @@ fn compute_break_even_point(profit_count_pairs: &mut [(f64, f64)], trade_count: 
 }
 
 /// 评估交易对性能 — 从 PairsSoA 直接读取（零 DataFrame 构建）
+#[cfg(test)]
 pub fn evaluate_pairs_soa(
     pairs: &PairsSoA,
     trade_dir: TradeDir,
     digits: i64,
+) -> Result<EvaluatePairs, WbtError> {
+    evaluate_rows(pairs, trade_dir, digits, 0..pairs.counts.len(), true)
+}
+
+/// Keep equivalent volume at the input precision; annualize before display rounding.
+/// Only the full Rust report exposes the sorted break-even statistic.
+pub(super) fn evaluate_rows(
+    pairs: &PairsSoA,
+    trade_dir: TradeDir,
+    digits: i64,
+    indices: impl Iterator<Item = usize>,
+    break_even: bool,
 ) -> Result<EvaluatePairs, WbtError> {
     let n = pairs.profit_bps.len();
     let volume_scale = 10_f64.powi(digits as i32);
@@ -132,15 +145,15 @@ pub fn evaluate_pairs_soa(
     let mut trade_count = 0.0f64;
     let mut win_trade_count = 0.0f64;
     let mut sum_win = 0.0f64;
-    let mut loss_trade_count = 0.0f64;
     let mut sum_loss = 0.0f64;
     let mut raw_trade_count = 0.0f64;
     let mut raw_win_trade_count = 0.0f64;
     let mut raw_loss_trade_count = 0.0f64;
     let mut sum_hold_bars = 0.0f64;
-    let mut profit_count_pairs: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut profit_count_pairs: Vec<(f64, f64)> =
+        Vec::with_capacity(if break_even { n } else { 0 });
 
-    for i in 0..n {
+    for i in indices {
         // 方向过滤
         if let Some(filter_str) = dir_filter
             && pairs.dirs[i] != filter_str
@@ -163,13 +176,14 @@ pub fn evaluate_pairs_soa(
             raw_win_trade_count += raw_count;
             sum_win += p * raw_count;
         } else {
-            loss_trade_count += count;
             raw_loss_trade_count += raw_count;
             sum_loss += p * raw_count;
         }
 
         sum_hold_bars += (pairs.hold_bars[i] as f64) * raw_count;
-        profit_count_pairs.push((p, raw_count));
+        if break_even {
+            profit_count_pairs.push((p, raw_count));
+        }
     }
 
     if trade_count <= 0.0 {
@@ -189,7 +203,14 @@ pub fn evaluate_pairs_soa(
     };
     let win_rate = win_trade_count / trade_count;
 
-    let break_even_point = compute_break_even_point(&mut profit_count_pairs, raw_trade_count);
+    if !sum_win.is_finite() || !sum_loss.is_finite() {
+        return Err(WbtError::InvalidInput("trade profit overflow".into()));
+    }
+    let break_even_point = if break_even {
+        compute_break_even_point(&mut profit_count_pairs, raw_trade_count)
+    } else {
+        0.0
+    };
 
     let total_profit_loss_ratio = if sum_loss == 0.0 {
         0.0
@@ -204,13 +225,13 @@ pub fn evaluate_pairs_soa(
 
     Ok(EvaluatePairs {
         trade_direction: trade_dir,
-        trade_count: trade_count.round_to_2_digit(),
+        trade_count: raw_trade_count / volume_scale,
         total_profit: (sum_win + sum_loss).round_to_2_digit(),
         single_trade_profit: ((sum_win + sum_loss) / raw_trade_count).round_to_2_digit(),
-        win_trade_count: win_trade_count.round_to_2_digit(),
+        win_trade_count: raw_win_trade_count / volume_scale,
         sum_win: sum_win.round_to_2_digit(),
         win_one: win_one.round_to_4_digit(),
-        loss_trade_count: loss_trade_count.round_to_2_digit(),
+        loss_trade_count: raw_loss_trade_count / volume_scale,
         sum_loss: sum_loss.round_to_2_digit(),
         loss_one: loss_one.round_to_4_digit(),
         win_rate: win_rate.round_to_4_digit(),

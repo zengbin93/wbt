@@ -11,7 +11,7 @@ use std::collections::HashMap;
 /// 回测报告，包含品种报告、日收益率和统计指标
 pub struct Report {
     pub symbols: Vec<SymbolsReport>,
-    /// 品种等权日收益
+    /// Portfolio date/total projection (TS: active mean, CS: sum).
     pub daily_return: DataFrame,
     pub stats: StatsReport,
     pub symbol_dict: Vec<String>,
@@ -27,7 +27,9 @@ pub struct Report {
 #[derive(Serialize)]
 pub struct SymbolsReport {
     pub symbol: String,
+    /// Empty until `report_with_symbols()` is requested. For one asset use `WeightBacktest::symbol_rows(symbol, false)`.
     pub daily: DataFrame,
+    /// Empty until `report_with_symbols()` is requested. For one asset use `WeightBacktest::symbol_rows(symbol, true)`.
     pub pair: DataFrame,
 }
 

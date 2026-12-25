@@ -93,23 +93,33 @@ pub fn calculate_position_risk(frame: &DataFrame) -> PolarsResult<DataFrame> {
         polars_ensure!(!weight.is_infinite(), ComputeError: "weight must not contain infinity");
         events.push((timestamp, symbol_id, weight));
     }
-    events.sort_by_key(|event| event.0);
+    if !events.is_sorted_by_key(|event| event.0) {
+        events.sort_by_key(|event| event.0);
+    }
     let leaves = symbol_ids.len().max(1).next_power_of_two();
     let mut tree = vec![Exposure::default(); 2 * leaves];
     let mut output_times = Vec::new();
-    let mut output_values = Vec::new();
-    for (index, &(timestamp, symbol_id, weight)) in events.iter().enumerate() {
-        if !weight.is_nan() {
-            let mut node = leaves + symbol_id;
+    let mut values: [Vec<f64>; 7] = Default::default();
+    let mut last_seen = vec![None; symbol_ids.len()];
+    for block in events.chunk_by(|a, b| a.0 == b.0) {
+        let timestamp = block[0].0;
+        // Walking backwards makes the last non-null update win. Each leaf
+        // is changed at most once; the tree still fixes the reduction order.
+        for &(_, id, weight) in block.iter().rev() {
+            if weight.is_nan() || last_seen[id] == Some(timestamp) {
+                continue;
+            }
+            last_seen[id] = Some(timestamp);
+            let mut node = leaves + id;
             tree[node] = Exposure::weight(weight);
             while node > 1 {
                 node /= 2;
                 tree[node] = Exposure::merge(tree[node * 2], tree[node * 2 + 1]);
             }
         }
-        if index + 1 == events.len() || events[index + 1].0 != timestamp {
-            output_times.push(timestamp);
-            output_values.push(tree[1].values());
+        output_times.push(timestamp);
+        for (col, val) in values.iter_mut().zip(tree[1].values()) {
+            col.push(val);
         }
     }
     let datetime = dt.datetime()?;
@@ -117,11 +127,10 @@ pub fn calculate_position_risk(frame: &DataFrame) -> PolarsResult<DataFrame> {
         .into_datetime(datetime.time_unit(), datetime.time_zone().clone())
         .into_series();
     let mut columns = vec![output_dt.into()];
-    for (index, name) in RISK_COLUMNS.iter().enumerate() {
-        let values: Vec<f64> = output_values.iter().map(|row| row[index]).collect();
-        columns.push(Series::new((*name).into(), values).into());
+    for (name, col) in RISK_COLUMNS.iter().zip(values) {
+        columns.push(Column::new((*name).into(), col));
     }
-    DataFrame::new(output_values.len(), columns)
+    DataFrame::new_infer_height(columns)
 }
 
 #[cfg(test)]

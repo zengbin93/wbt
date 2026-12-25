@@ -1,7 +1,7 @@
 //! pairs 聚合去重 + 每年最赚/最亏关键交易。
 //!
 //! 业务口径（见飞书设计文档 §九 / §十一）：
-//! - **聚合键**：`(symbol, 开仓时间, 平仓时间)`。引擎按 LIFO 撮合，一次平仓可能命中多个
+//! - **聚合键**：`(symbol, 开仓时间, 平仓时间, 方向)`。引擎按 LIFO 撮合，一次平仓可能命中多个
 //!   lot，从而产出多条共享同一 `(open_dt, close_dt)` 的部分成交记录；按此键聚合即去重。
 //! - **count**：被合并的原始开平记录数量。
 //! - **盈亏比例**：按成交量（`counts`）加权平均的 `profit_bp`，单位 BP（与 `pairs` 的
@@ -31,7 +31,7 @@ pub struct AggRow {
     pub count: i64,
 }
 
-/// 按 `(sym_id, open_dt, close_dt)` 聚合 `PairsSoA`，结果按该键升序稳定排列。
+/// 按 `(sym_id, open_dt, close_dt, dir)` 聚合 `PairsSoA`，结果按该键升序稳定排列。
 pub fn aggregate_pairs(pairs: &PairsSoA) -> Vec<AggRow> {
     // 累加器：(profit*vol 之和, vol 之和, 记录数, hold_bars, dir, open_px, close_px)
     struct Acc {
@@ -44,10 +44,15 @@ pub fn aggregate_pairs(pairs: &PairsSoA) -> Vec<AggRow> {
         close_price: f64,
     }
 
-    let mut groups: BTreeMap<(u32, i64, i64), Acc> = BTreeMap::new();
+    let mut groups: BTreeMap<(u32, i64, i64, &'static str), Acc> = BTreeMap::new();
 
     for i in 0..pairs.sym_ids.len() {
-        let key = (pairs.sym_ids[i], pairs.open_dts[i], pairs.close_dts[i]);
+        let key = (
+            pairs.sym_ids[i],
+            pairs.open_dts[i],
+            pairs.close_dts[i],
+            pairs.dirs[i],
+        );
         let w = pairs.counts[i] as f64;
         let entry = groups.entry(key).or_insert_with(|| Acc {
             sum_pw: 0.0,
@@ -69,7 +74,7 @@ pub fn aggregate_pairs(pairs: &PairsSoA) -> Vec<AggRow> {
 
     groups
         .into_iter()
-        .map(|((sym_id, open_dt, close_dt), a)| {
+        .map(|((sym_id, open_dt, close_dt, _), a)| {
             let profit_bp = if a.sum_w != 0.0 {
                 // 与引擎 profit_bp 一致，保留两位小数
                 (a.sum_pw / a.sum_w * 100.0).round() / 100.0
@@ -108,27 +113,25 @@ fn select_key_trades(
 
     let mut out: Vec<(i32, &'static str, usize)> = Vec::new();
     for (year, mut idxs) in by_year {
-        // best：profit 降序；tiebreak open_dt 升序保证稳定
-        idxs.sort_by(|&a, &b| {
-            agg[b]
-                .profit_bp
-                .total_cmp(&agg[a].profit_bp)
+        // Original index is the final tie-breaker. Only rank the requested
+        // prefix, then select worst from the disjoint remaining suffix.
+        for kind in ["best", "worst"] {
+            let cmp = |&a: &usize, &b: &usize| {
+                let profit = agg[a].profit_bp.total_cmp(&agg[b].profit_bp);
+                (if kind == "best" {
+                    profit.reverse()
+                } else {
+                    profit
+                })
                 .then(agg[a].open_dt.cmp(&agg[b].open_dt))
-        });
-        let mut best: Vec<usize> = Vec::new();
-        for &i in idxs.iter().take(top) {
-            best.push(i);
-            out.push((year, "best", i));
-        }
-        // worst：profit 升序；剔除已入 best 的交易，避免同一笔同时是最赚和最亏
-        idxs.sort_by(|&a, &b| {
-            agg[a]
-                .profit_bp
-                .total_cmp(&agg[b].profit_bp)
-                .then(agg[a].open_dt.cmp(&agg[b].open_dt))
-        });
-        for &i in idxs.iter().filter(|i| !best.contains(i)).take(top) {
-            out.push((year, "worst", i));
+                .then(a.cmp(&b))
+            };
+            let k = top.min(idxs.len());
+            if k < idxs.len() {
+                idxs.select_nth_unstable_by(k, cmp);
+            }
+            idxs[..k].sort_unstable_by(cmp);
+            out.extend(idxs.drain(..k).map(|i| (year, kind, i)));
         }
     }
     out
@@ -207,7 +210,15 @@ pub fn key_trades_to_df(
     // 选榜前先把 LIFO 拆分的同一段持仓还原为真实持仓段（按 open_dt 或 close_dt 任一相同
     // 传递合并），避免同段被重复枚举、重复上榜。aggregated_pairs 仍用未合并的 agg，语义不变。
     let merged = merge_holding_segments(agg);
-    let selected = select_key_trades(&merged, top, pairs.time_unit);
+    segments_to_df(pairs, &merged, top)
+}
+
+pub(super) fn segments_to_df(
+    pairs: &PairsSoA,
+    merged: &[AggRow],
+    top: usize,
+) -> Result<DataFrame, WbtError> {
+    let selected = select_key_trades(merged, top, pairs.time_unit);
     agg_rows_to_columns(
         pairs,
         selected

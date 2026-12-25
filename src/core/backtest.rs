@@ -6,62 +6,13 @@ use crate::core::utils::{RoundToNthDigit, date_key_to_naive_date, std_inline};
 use crate::core::{
     WeightBacktest,
     errors::WbtError,
-    evaluate_pairs::evaluate_pairs_soa,
-    report::{Report, StatsReport, SymbolsReport},
+    evaluate_pairs::evaluate_rows,
+    report::{Report, StatsReport},
     utils::WeightType,
 };
-use anyhow::Context;
 use polars::prelude::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-
-// ---------------------------------------------------------------------------
-// Helper: aggregate long/short returns from DailysSoA per date
-// ---------------------------------------------------------------------------
-
-/// Returns (long_returns, short_returns) aggregated per date, aligned with daily_totals.date_keys.
-fn aggregate_long_short_returns(
-    dailys_soa: &DailysSoA,
-    daily_totals: &DailyTotals,
-    weight_type: WeightType,
-) -> (Vec<f64>, Vec<f64>) {
-    let n_dates = daily_totals.date_keys.len();
-    let mut row_by_date = hashbrown::HashMap::with_capacity(n_dates);
-    for (row, &dk) in daily_totals.date_keys.iter().enumerate() {
-        row_by_date.insert(dk, row);
-    }
-
-    let mut long_sum = vec![0.0f64; n_dates];
-    let mut short_sum = vec![0.0f64; n_dates];
-    let mut long_count = vec![0usize; n_dates];
-    let mut short_count = vec![0usize; n_dates];
-
-    for i in 0..dailys_soa.sym_ids.len() {
-        let dk = dt_to_date_key_fast(dailys_soa.date_ticks[i], dailys_soa.time_unit);
-        if let Some(&row) = row_by_date.get(&dk) {
-            long_sum[row] += dailys_soa.long_return[i];
-            short_sum[row] += dailys_soa.short_return[i];
-            long_count[row] += 1;
-            short_count[row] += 1;
-        }
-    }
-
-    match weight_type {
-        WeightType::TS => {
-            for row in 0..n_dates {
-                if long_count[row] > 0 {
-                    long_sum[row] /= long_count[row] as f64;
-                }
-                if short_count[row] > 0 {
-                    short_sum[row] /= short_count[row] as f64;
-                }
-            }
-        }
-        WeightType::CS => { /* sum is already what we want */ }
-    }
-
-    (long_sum, short_sum)
-}
 
 // ---------------------------------------------------------------------------
 // Helper: build stats dict from returns + pairs
@@ -72,6 +23,7 @@ fn build_stats_dict(
     date_keys: &[i32],
     returns: &[f64],
     pairs_soa: &PairsSoA,
+    indices: impl Iterator<Item = usize>,
     digits: i64,
     trade_dir: TradeDir,
     yearly_days: usize,
@@ -80,7 +32,7 @@ fn build_stats_dict(
     symbols_count: usize,
 ) -> Result<HashMap<String, Value>, WbtError> {
     let dp = daily_performance(returns, Some(yearly_days))?;
-    let ep = evaluate_pairs_soa(pairs_soa, trade_dir, digits)?;
+    let ep = evaluate_rows(pairs_soa, trade_dir, digits, indices, false)?;
     let pwr = period_win_rates(date_keys, returns, yearly_days as i64);
 
     let n_dates = date_keys.len();
@@ -121,44 +73,27 @@ fn build_stats_dict(
 }
 
 // ---------------------------------------------------------------------------
-// Helper: filter PairsSoA by date range
-// ---------------------------------------------------------------------------
-
-fn filter_pairs_by_date(pairs: &PairsSoA, sdt: i32, edt: i32) -> PairsSoA {
-    let mut indices = Vec::new();
-    for i in 0..pairs.sym_ids.len() {
-        let open_dk = dt_to_date_key_fast(pairs.open_dts[i], pairs.time_unit);
-        let close_dk = dt_to_date_key_fast(pairs.close_dts[i], pairs.time_unit);
-        if open_dk >= sdt && close_dk <= edt {
-            indices.push(i);
-        }
-    }
-
-    PairsSoA {
-        sym_ids: indices.iter().map(|&i| pairs.sym_ids[i]).collect(),
-        dirs: indices.iter().map(|&i| pairs.dirs[i]).collect(),
-        open_dts: indices.iter().map(|&i| pairs.open_dts[i]).collect(),
-        close_dts: indices.iter().map(|&i| pairs.close_dts[i]).collect(),
-        open_prices: indices.iter().map(|&i| pairs.open_prices[i]).collect(),
-        close_prices: indices.iter().map(|&i| pairs.close_prices[i]).collect(),
-        hold_bars: indices.iter().map(|&i| pairs.hold_bars[i]).collect(),
-        event_seqs: indices.iter().map(|&i| pairs.event_seqs[i]).collect(),
-        profit_bps: indices.iter().map(|&i| pairs.profit_bps[i]).collect(),
-        counts: indices.iter().map(|&i| pairs.counts[i]).collect(),
-        time_unit: pairs.time_unit,
-        symbol_dict: pairs.symbol_dict.clone(),
-    }
+// Close times are monotone within each symbol. LIFO open times are not.
+// Compare in days so the day after the maximum ns timestamp cannot overflow.
+fn matching_rows<'a>(
+    pairs: &'a PairsSoA,
+    runs: &'a [std::ops::Range<usize>],
+    start: i32,
+    end: i32,
+) -> impl Iterator<Item = usize> + 'a {
+    let day = move |tick| super::native_engine::dt_to_days_since_epoch(tick, pairs.time_unit);
+    runs.iter().flat_map(move |run| {
+        let ticks = &pairs.close_dts[run.clone()];
+        let lo = run.start + ticks.partition_point(|&x| day(x) < start);
+        let hi = run.start + ticks.partition_point(|&x| day(x) <= end);
+        (lo..hi).filter(move |&i| day(pairs.open_dts[i]) >= start)
+    })
 }
-
-// ---------------------------------------------------------------------------
-// WeightBacktest impl
-// ---------------------------------------------------------------------------
 
 impl WeightBacktest {
     pub(crate) fn build_daily_return_df(
         dailys_soa: &DailysSoA,
         daily_totals: &DailyTotals,
-        weight_type: WeightType,
     ) -> Result<DataFrame, WbtError> {
         let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
         let dr_dates: Vec<i32> = daily_totals
@@ -175,38 +110,6 @@ impl WeightBacktest {
             row_by_date.insert(date_key, row);
         }
 
-        let mut per_symbol =
-            vec![vec![None; daily_totals.date_keys.len()]; dailys_soa.symbol_dict.len()];
-        for i in 0..dailys_soa.sym_ids.len() {
-            let date_key = dt_to_date_key_fast(dailys_soa.date_ticks[i], dailys_soa.time_unit);
-            if let Some(&row) = row_by_date.get(&date_key) {
-                per_symbol[dailys_soa.sym_ids[i] as usize][row] = Some(dailys_soa.ret[i]);
-            }
-        }
-
-        let mut total_values = Vec::with_capacity(daily_totals.date_keys.len());
-        for row in 0..daily_totals.date_keys.len() {
-            let mut sum = 0.0;
-            let mut count = 0usize;
-            for sym_values in &per_symbol {
-                if let Some(value) = sym_values[row] {
-                    sum += value;
-                    count += 1;
-                }
-            }
-            let total = match weight_type {
-                WeightType::TS => {
-                    if count > 0 {
-                        sum / count as f64
-                    } else {
-                        0.0
-                    }
-                }
-                WeightType::CS => sum,
-            };
-            total_values.push(total);
-        }
-
         let mut columns = Vec::with_capacity(dailys_soa.symbol_dict.len() + 2);
         columns.push(
             Series::new("date".into(), dr_dates)
@@ -214,10 +117,17 @@ impl WeightBacktest {
                 .map_err(WbtError::Polars)?
                 .into_column(),
         );
-        for (sym, values) in dailys_soa.symbol_dict.iter().zip(per_symbol) {
+        let mut i = 0;
+        for (id, sym) in dailys_soa.symbol_dict.iter().enumerate() {
+            let mut values = vec![None; daily_totals.date_keys.len()];
+            while dailys_soa.sym_ids.get(i) == Some(&(id as u32)) {
+                let dk = dt_to_date_key_fast(dailys_soa.date_ticks[i], dailys_soa.time_unit);
+                values[row_by_date[&dk]] = Some(dailys_soa.ret[i]);
+                i += 1;
+            }
             columns.push(Series::new(sym.as_str().into(), values).into_column());
         }
-        columns.push(Series::new("total".into(), total_values).into_column());
+        columns.push(Series::new("total".into(), &daily_totals.totals).into_column());
 
         DataFrame::new_infer_height(columns).map_err(WbtError::Polars)
     }
@@ -228,16 +138,34 @@ impl WeightBacktest {
         weight_type: WeightType,
         yearly_days: usize,
     ) -> Result<(), WbtError> {
-        let (symbols_report, dailys_soa, pairs_soa, daily_totals, symbol_dict) = self
-            .process_symbols(weight_type)
-            .context("Failed to process symbols in parallel")?;
+        if yearly_days == 0 || yearly_days > i64::MAX as usize {
+            return Err(WbtError::InvalidInput(
+                "yearly_days must be positive and fit i64".into(),
+            ));
+        }
+        let symbols: Vec<_> = self.symbols.iter().map(|s| s.to_string()).collect();
+        let output = super::native_engine::NativeEngine::process_portfolio(
+            &self.dfw,
+            &symbols,
+            self.digits,
+            self.fee_rate,
+            weight_type == WeightType::TS,
+        )?;
+        let (symbols_report, dailys_soa, pairs_soa, daily_totals, symbol_dict) = output.tables;
+        let (long_returns, short_returns) = output.directions;
 
         let start_date = date_key_to_naive_date(daily_totals.start_date_key);
         let end_date = date_key_to_naive_date(daily_totals.end_date_key);
 
         let dp = daily_performance(&daily_totals.totals, Some(yearly_days))?;
 
-        let ep = evaluate_pairs_soa(&pairs_soa, TradeDir::LongShort, self.digits)?;
+        let ep = evaluate_rows(
+            &pairs_soa,
+            TradeDir::LongShort,
+            self.digits,
+            0..pairs_soa.counts.len(),
+            true,
+        )?;
 
         let pwr = period_win_rates(
             &daily_totals.date_keys,
@@ -277,15 +205,12 @@ impl WeightBacktest {
             annual_trade_count,
         };
 
-        // Build long/short stats
-        let (long_returns, short_returns) =
-            aggregate_long_short_returns(&dailys_soa, &daily_totals, weight_type);
-
         let symbols_count = self.symbols.len();
         let long_stats = build_stats_dict(
             &daily_totals.date_keys,
             &long_returns,
             &pairs_soa,
+            0..pairs_soa.counts.len(),
             self.digits,
             TradeDir::Long,
             yearly_days,
@@ -297,6 +222,7 @@ impl WeightBacktest {
             &daily_totals.date_keys,
             &short_returns,
             &pairs_soa,
+            0..pairs_soa.counts.len(),
             self.digits,
             TradeDir::Short,
             yearly_days,
@@ -327,6 +253,23 @@ impl WeightBacktest {
         self.dailys_cache = None;
         self.pairs_cache = None;
         self.agg_pairs_cache = None;
+        self.holding_segments = None;
+        self.direction_returns = (long_returns, short_returns);
+        self.weight_prefix = Vec::with_capacity(daily_totals.weight_count_dates.len() + 1);
+        let mut counts = [0u64; 3];
+        self.weight_prefix.push(counts);
+        for i in 0..daily_totals.weight_count_dates.len() {
+            counts[0] += daily_totals.long_count_per_day[i];
+            counts[1] += daily_totals.short_count_per_day[i];
+            counts[2] += daily_totals.weight_rows_per_day[i];
+            self.weight_prefix.push(counts);
+        }
+        self.pair_runs.clear();
+        let mut start = 0;
+        for block in pairs_soa.sym_ids.chunk_by(|a, b| a == b) {
+            self.pair_runs.push(start..start + block.len());
+            start += block.len();
+        }
         self.weight_type = Some(weight_type);
         self.yearly_days = yearly_days;
         self.dailys_soa = Some(dailys_soa);
@@ -357,10 +300,6 @@ impl WeightBacktest {
         edt: Option<i32>,
         kind: &str,
     ) -> Result<HashMap<String, Value>, WbtError> {
-        let dailys_soa = self
-            .dailys_soa
-            .as_ref()
-            .ok_or_else(|| WbtError::NoneValue("dailys_soa not computed yet".into()))?;
         let pairs_soa = self
             .pairs_soa
             .as_ref()
@@ -369,83 +308,50 @@ impl WeightBacktest {
             .report
             .as_ref()
             .ok_or_else(|| WbtError::NoneValue("report not computed yet".into()))?;
-        let weight_type = self
-            .weight_type
-            .ok_or_else(|| WbtError::NoneValue("weight_type not set".into()))?;
-
         let daily_totals = &report.daily_totals;
 
         let actual_sdt = sdt.unwrap_or(daily_totals.start_date_key);
         let actual_edt = edt.unwrap_or(daily_totals.end_date_key);
 
-        // Filter dailys by date range and aggregate returns per date
-        let n_dates = daily_totals.date_keys.len();
-        let mut row_by_date = hashbrown::HashMap::with_capacity(n_dates);
-        for (row, &dk) in daily_totals.date_keys.iter().enumerate() {
-            row_by_date.insert(dk, row);
-        }
-
-        // Collect per-date sums based on kind
-        let mut date_sum = vec![0.0f64; n_dates];
-        let mut date_count = vec![0usize; n_dates];
-
-        for i in 0..dailys_soa.sym_ids.len() {
-            let dk = dt_to_date_key_fast(dailys_soa.date_ticks[i], dailys_soa.time_unit);
-            if dk < actual_sdt || dk > actual_edt {
-                continue;
-            }
-            if let Some(&row) = row_by_date.get(&dk) {
-                let val = match kind {
-                    "多头" => dailys_soa.long_return[i],
-                    "空头" => dailys_soa.short_return[i],
-                    _ => dailys_soa.ret[i], // "多空" or default
-                };
-                date_sum[row] += val;
-                date_count[row] += 1;
-            }
-        }
-
-        // Build filtered date_keys and returns
-        let mut filtered_date_keys = Vec::new();
-        let mut filtered_returns = Vec::new();
-        for row in 0..n_dates {
-            let dk = daily_totals.date_keys[row];
-            if dk < actual_sdt || dk > actual_edt {
-                continue;
-            }
-            if date_count[row] == 0 {
-                continue;
-            }
-            let val = match weight_type {
-                WeightType::TS => date_sum[row] / date_count[row] as f64,
-                WeightType::CS => date_sum[row],
-            };
-            filtered_date_keys.push(dk);
-            filtered_returns.push(val);
-        }
-
-        // Filter pairs
-        let trade_dir = match kind {
-            "多头" => TradeDir::Long,
-            "空头" => TradeDir::Short,
-            _ => TradeDir::LongShort,
+        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let days = |key: i32| {
+            chrono::NaiveDate::from_ymd_opt(
+                key / 10000,
+                (key / 100 % 100) as u32,
+                (key % 100) as u32,
+            )
+            .filter(|_| (1..=9999).contains(&(key / 10000)))
+            .map(|d| (d - epoch).num_days() as i32)
+            .ok_or_else(|| WbtError::InvalidInput(format!("invalid date: {key}")))
         };
-        let filtered_pairs = filter_pairs_by_date(pairs_soa, actual_sdt, actual_edt);
+        // Display return dates as before. An omitted bound must not exclude the
+        // initial position or single-bar symbols without a return on that date.
+        let start = sdt.map(days).transpose()?.unwrap_or(i32::MIN);
+        let end = edt.map(days).transpose()?.unwrap_or(i32::MAX);
+        let dates = &daily_totals.date_keys;
+        let lo = dates.partition_point(|&v| v < actual_sdt);
+        let hi = dates.partition_point(|&v| v <= actual_edt).max(lo);
+        let (trade_dir, returns) = match kind {
+            "多头" => (TradeDir::Long, &self.direction_returns.0),
+            "空头" => (TradeDir::Short, &self.direction_returns.1),
+            "多空" => (TradeDir::LongShort, &daily_totals.totals),
+            _ => {
+                return Err(WbtError::InvalidInput(
+                    "kind must be 多空, 多头 or 空头".into(),
+                ));
+            }
+        };
 
         // Per-day weight row counts → long/short rate within [actual_sdt, actual_edt].
         // `weight_count_dates` is sorted ascending and decoupled from `date_keys`
-        // (which loses each symbol's last day due to symbol-day aggregation).
+        // (which may exclude the first bar of each symbol).
         let wt_dates = &daily_totals.weight_count_dates;
-        let start_idx = wt_dates.partition_point(|&dk| dk < actual_sdt);
-        let end_idx = wt_dates.partition_point(|&dk| dk <= actual_edt);
-        let mut seg_long_count: u64 = 0;
-        let mut seg_short_count: u64 = 0;
-        let mut seg_weight_rows: u64 = 0;
-        for row in start_idx..end_idx {
-            seg_long_count += daily_totals.long_count_per_day[row];
-            seg_short_count += daily_totals.short_count_per_day[row];
-            seg_weight_rows += daily_totals.weight_rows_per_day[row];
-        }
+        let start_idx = wt_dates.partition_point(|&dk| dk < sdt.unwrap_or(i32::MIN));
+        let end_idx = wt_dates.partition_point(|&dk| dk <= edt.unwrap_or(i32::MAX));
+        let before = self.weight_prefix[start_idx];
+        let after = self.weight_prefix[end_idx.max(start_idx)];
+        let [seg_long_count, seg_short_count, seg_weight_rows] =
+            std::array::from_fn(|i| after[i] - before[i]);
         let (long_rate, short_rate) = if seg_weight_rows > 0 {
             let lr = (seg_long_count as f64 / seg_weight_rows as f64).round_to_4_digit();
             let sr = (seg_short_count as f64 / seg_weight_rows as f64).round_to_4_digit();
@@ -459,9 +365,10 @@ impl WeightBacktest {
         };
 
         let mut stats = build_stats_dict(
-            &filtered_date_keys,
-            &filtered_returns,
-            &filtered_pairs,
+            &dates[lo..hi],
+            &returns[lo..hi],
+            pairs_soa,
+            matching_rows(pairs_soa, &self.pair_runs, start, end),
             self.digits,
             trade_dir,
             self.yearly_days,
@@ -486,26 +393,18 @@ impl WeightBacktest {
 
     /// 波动率调整后的多头超额收益统计
     pub fn long_alpha_stats(&self) -> Result<HashMap<String, Value>, WbtError> {
-        let dailys_soa = self
-            .dailys_soa
-            .as_ref()
-            .ok_or_else(|| WbtError::NoneValue("dailys_soa not computed yet".into()))?;
         let report = self
             .report
             .as_ref()
             .ok_or_else(|| WbtError::NoneValue("report not computed yet".into()))?;
-        let weight_type = self
-            .weight_type
-            .ok_or_else(|| WbtError::NoneValue("weight_type not set".into()))?;
-
         let daily_totals = &report.daily_totals;
         let yearly_days = self.yearly_days;
 
-        let (long_returns, _) = aggregate_long_short_returns(dailys_soa, daily_totals, weight_type);
+        let long_returns = &self.direction_returns.0;
         let bench_returns = &daily_totals.benchmark_means;
 
         let yd_sqrt = (yearly_days as f64).sqrt();
-        let long_vol = std_inline(&long_returns) * yd_sqrt;
+        let long_vol = std_inline(long_returns) * yd_sqrt;
         let bench_vol = std_inline(bench_returns) * yd_sqrt;
 
         // If either vol is near zero, return default zeros
@@ -593,28 +492,19 @@ impl WeightBacktest {
             }
         };
 
-        let dailys_soa = self
-            .dailys_soa
-            .as_ref()
-            .ok_or_else(|| WbtError::NoneValue("dailys_soa not computed yet".into()))?;
         let report = self
             .report
             .as_ref()
             .ok_or_else(|| WbtError::NoneValue("report not computed yet".into()))?;
-        let weight_type = self
-            .weight_type
-            .ok_or_else(|| WbtError::NoneValue("weight_type not set".into()))?;
-
         let daily_totals = &report.daily_totals;
-        let (long_returns, _short_returns) =
-            aggregate_long_short_returns(dailys_soa, daily_totals, weight_type);
+        let long_returns = &self.direction_returns.0;
 
         judge(
             parsed_mode,
             &daily_totals.date_keys,
             &daily_totals.totals,
             &daily_totals.benchmark_means,
-            &long_returns,
+            long_returns,
             self.yearly_days,
             target_vol,
             max_dd_threshold,
@@ -623,32 +513,6 @@ impl WeightBacktest {
             min_year_days,
             recent_days,
             min_history_days,
-        )
-    }
-
-    /// 并行处理所有交易品种，返回 SoA 而非 DataFrame
-    #[allow(clippy::type_complexity)]
-    fn process_symbols(
-        &self,
-        weight_type: WeightType,
-    ) -> Result<
-        (
-            Vec<SymbolsReport>,
-            DailysSoA,
-            PairsSoA,
-            DailyTotals,
-            Vec<String>,
-        ),
-        WbtError,
-    > {
-        let symbols: Vec<String> = self.symbols.iter().map(|s| s.to_string()).collect();
-        let weight_type_is_ts = matches!(weight_type, WeightType::TS);
-        crate::core::native_engine::NativeEngine::process_all(
-            &self.dfw,
-            &symbols,
-            self.digits,
-            self.fee_rate,
-            weight_type_is_ts,
         )
     }
 }
@@ -1187,23 +1051,12 @@ mod tests {
         }
     }
 
-    /// Invalid kind in segment_stats should fall back to "多空" (default) behaviour.
     #[test]
-    fn segment_stats_invalid_kind_defaults_to_all() {
-        let df = make_test_dataframe();
-        let mut wb = WeightBacktest::new(df, 2, Some(0.0002)).unwrap();
+    fn invalid_segment_kind_and_calendar_keys_are_rejected() {
+        let mut wb = WeightBacktest::new(make_test_dataframe(), 2, None).unwrap();
         wb.backtest(Some(1), WeightType::TS, 252).unwrap();
-
-        let stats_default = wb.segment_stats(None, None, "多空").unwrap();
-        let stats_invalid = wb.segment_stats(None, None, "invalid_kind").unwrap();
-
-        // Both should produce the same 年化收益 value since invalid falls back to ret
-        let default_ret = stats_default["年化收益"].as_f64().unwrap_or(0.0);
-        let invalid_ret = stats_invalid["年化收益"].as_f64().unwrap_or(0.0);
-        assert!(
-            (default_ret - invalid_ret).abs() < 1e-10,
-            "invalid kind should produce same result as 多空: {default_ret} vs {invalid_ret}"
-        );
+        assert!(wb.segment_stats(None, None, "invalid_kind").is_err());
+        assert!(wb.segment_stats(Some(20240230), None, "多空").is_err());
     }
 
     #[test]

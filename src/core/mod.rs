@@ -41,6 +41,10 @@ pub struct WeightBacktest {
     pairs_cache: Option<DataFrame>,
     /// 聚合开平记录缓存（aggregated_pairs / key_trades 共用，避免重复聚合）
     agg_pairs_cache: Option<Vec<key_trades::AggRow>>,
+    holding_segments: Option<Vec<key_trades::AggRow>>,
+    direction_returns: (Vec<f64>, Vec<f64>),
+    pair_runs: Vec<std::ops::Range<usize>>,
+    weight_prefix: Vec<[u64; 3]>,
     weight_type: Option<WeightType>,
     report: Option<Report>,
     /// 年化交易天数
@@ -81,12 +85,15 @@ impl WeightBacktest {
                 "digits must be in 0..=10, got {digits}"
             )));
         }
+        if fee_rate.is_some_and(|rate| !rate.is_finite()) {
+            return Err(WbtError::InvalidInput("fee_rate must be finite".into()));
+        }
         let dfw = Self::validate_input(dfw)?;
         // dt列格式转换
         let mut dfw = Self::convert_datetime(dfw)
             .map_err(|e| WbtError::InvalidInput(format!("column 'dt': {e}")))?;
         // weight列格式处理
-        Self::round_weight(&mut dfw, digits).context("Failed to round weight")?;
+        Self::round_weight(&mut dfw, digits)?;
 
         let symbols = Self::unique_symbols(&dfw).context("Failed to unique_symbols")?;
 
@@ -131,9 +138,28 @@ impl WeightBacktest {
                 write_pos[sid] += 1;
             }
 
-            let perm_idx = IdxCa::new(PlSmallStr::from("idx"), &perm);
+            // Counting sort is stable. Sort only out-of-order symbol blocks,
+            // never the full (often already ordered) frame or its extra columns.
+            let ticks = dfw.column("dt")?.datetime()?.phys.rechunk();
+            let ticks = ticks.cont_slice()?;
+            let mut start = 0;
+            for end in write_pos {
+                let run = &mut perm[start..end as usize];
+                let time = |&i: &u32| ticks[i as usize];
+                if !run.is_sorted_by_key(time) {
+                    run.sort_by_key(time);
+                }
+                if run.windows(2).any(|v| time(&v[0]) == time(&v[1])) {
+                    return Err(WbtError::InvalidInput(
+                        "duplicate (symbol, dt) is ambiguous".into(),
+                    ));
+                }
+                start = end as usize;
+            }
+
             let sym_id_vals: Vec<u32> = perm.iter().map(|&i| sym_ids[i as usize]).collect();
 
+            let perm_idx = IdxCa::from_vec("idx".into(), perm);
             DataFrame::new_infer_height(vec![
                 Column::new("sym_id".into(), sym_id_vals),
                 dfw.column("dt")?
@@ -166,6 +192,10 @@ impl WeightBacktest {
             dailys_cache: None,
             pairs_cache: None,
             agg_pairs_cache: None,
+            holding_segments: None,
+            direction_returns: Default::default(),
+            pair_runs: Vec::new(),
+            weight_prefix: Vec::new(),
             weight_type: None,
             report: None,
             yearly_days: 252,
@@ -185,21 +215,42 @@ impl WeightBacktest {
             .unwrap_or("")
             .to_lowercase();
 
+        let read_error = |e: PolarsError| match e {
+            PolarsError::ColumnNotFound(_) => WbtError::InvalidInput(e.to_string()),
+            _ => WbtError::Polars(e),
+        };
+        let columns = || {
+            Some(
+                ["dt", "symbol", "weight", "price"]
+                    .map(String::from)
+                    .to_vec(),
+            )
+        };
         let df = match ext.as_str() {
-            "csv" => {
-                CsvReader::new(std::fs::File::open(p).map_err(|e| WbtError::Io(e.to_string()))?)
-                    .finish()
-                    .map_err(WbtError::Polars)?
-            }
+            "csv" => CsvReadOptions::default()
+                .with_columns(Some(
+                    ["dt", "symbol", "weight", "price"]
+                        .map(PlSmallStr::from)
+                        .into(),
+                ))
+                .into_reader_with_file_handle(
+                    std::fs::File::open(p).map_err(|e| WbtError::Io(e.to_string()))?,
+                )
+                .finish()
+                .map_err(read_error)?,
             "parquet" => {
                 let file = std::fs::File::open(p).map_err(|e| WbtError::Io(e.to_string()))?;
                 ParquetReader::new(file)
+                    .with_columns(columns())
                     .finish()
-                    .map_err(WbtError::Polars)?
+                    .map_err(read_error)?
             }
             "feather" | "arrow" => {
                 let file = std::fs::File::open(p).map_err(|e| WbtError::Io(e.to_string()))?;
-                IpcReader::new(file).finish().map_err(WbtError::Polars)?
+                IpcReader::new(file)
+                    .with_columns(columns())
+                    .finish()
+                    .map_err(read_error)?
             }
             _ => {
                 return Err(WbtError::Io(format!(
@@ -219,7 +270,7 @@ impl WeightBacktest {
         weight_type: WeightType,
         yearly_days: usize,
     ) -> Result<(), WbtError> {
-        let n_jobs = n_jobs.unwrap_or(4);
+        let n_jobs = n_jobs.unwrap_or(4).min(self.symbols.len().max(1));
 
         let pool = rayon::ThreadPoolBuilder::new()
             .stack_size(64 * 1024 * 1024)
@@ -241,10 +292,7 @@ impl WeightBacktest {
                 .report
                 .as_ref()
                 .ok_or_else(|| WbtError::NoneValue("report not computed yet".into()))?;
-            let weight_type = self
-                .weight_type
-                .ok_or_else(|| WbtError::NoneValue("weight_type not computed yet".into()))?;
-            let df = Self::build_daily_return_df(dailys_soa, &report.daily_totals, weight_type)?;
+            let df = Self::build_daily_return_df(dailys_soa, &report.daily_totals)?;
             self.daily_return_cache = Some(df);
         }
         Ok(self.daily_return_cache.as_ref().unwrap())
@@ -275,6 +323,123 @@ impl WeightBacktest {
         Ok(self.pairs_cache.as_ref())
     }
 
+    /// Read one symbol block without serializing the other symbols. Returns its
+    /// offset and either a slice of the existing cache or just the requested rows.
+    pub fn symbol_rows(&self, symbol: &str, pairs: bool) -> Result<(usize, DataFrame), WbtError> {
+        let (offset, _, df) = self.symbol_page(symbol, pairs, false)?;
+        Ok((offset, df))
+    }
+
+    /// On sequential Python reads amortize IPC over a bounded page of complete
+    /// symbol runs. An isolated lookup never constructs unrelated rows.
+    pub(crate) fn symbol_page(
+        &self,
+        symbol: &str,
+        pairs: bool,
+        prefetch: bool,
+    ) -> Result<(usize, Option<&str>, DataFrame), WbtError> {
+        let id = self
+            .symbols
+            .binary_search_by(|s| s.as_ref().cmp(symbol))
+            .ok()
+            .map(|i| i as u32);
+        let (ids, cached) = if pairs {
+            (
+                self.pairs_soa.as_ref().map(|p| &p.sym_ids),
+                &self.pairs_cache,
+            )
+        } else {
+            (
+                self.dailys_soa.as_ref().map(|d| &d.sym_ids),
+                &self.dailys_cache,
+            )
+        };
+        let ids = ids.ok_or_else(|| WbtError::NoneValue("backtest not computed".into()))?;
+        let (lo, mut hi) = id.map_or((0, 0), |id| {
+            (
+                ids.partition_point(|&v| v < id),
+                ids.partition_point(|&v| v <= id),
+            )
+        });
+        if prefetch && hi > lo {
+            let limit = lo.saturating_add(8192).min(ids.len());
+            if limit > hi {
+                hi = match ids.get(limit) {
+                    None => limit,
+                    Some(&next) => hi + ids[hi..limit].partition_point(|&sid| sid < next),
+                };
+            }
+        }
+        let next = ids.get(hi).map(|&id| self.symbols[id as usize].as_ref());
+        let frame = if let Some(df) = cached {
+            df.slice(lo as i64, hi - lo)
+        } else if pairs {
+            self.pairs_soa.as_ref().unwrap().rows(lo, hi)?
+        } else {
+            self.dailys_soa.as_ref().unwrap().rows(lo, hi)?
+        };
+        Ok((lo, next, frame))
+    }
+
+    /// Explicitly populate the legacy per-symbol report fields. Ordinary
+    /// report/summary access remains lazy, without allocating a table per asset.
+    pub fn report_with_symbols(&mut self) -> Result<&Report, WbtError> {
+        self.dailys_df()?;
+        self.pairs_df()?;
+        let symbols = self
+            .symbols
+            .iter()
+            .map(|symbol| {
+                Ok(SymbolsReport {
+                    symbol: symbol.to_string(),
+                    daily: self.symbol_rows(symbol, false)?.1,
+                    pair: self.symbol_rows(symbol, true)?.1,
+                })
+            })
+            .collect::<Result<Vec<_>, WbtError>>()?;
+        let report = self
+            .report
+            .as_mut()
+            .ok_or_else(|| WbtError::NoneValue("report not computed".into()))?;
+        report.symbols = symbols;
+        Ok(report)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn result_curves(&self) -> Result<DataFrame, WbtError> {
+        let mut df = self.alpha_df()?;
+        df.with_column(Column::new("多头".into(), &self.direction_returns.0))?;
+        df.with_column(Column::new("空头".into(), &self.direction_returns.1))?;
+        Ok(df)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn symbol_returns(&self) -> Result<DataFrame, WbtError> {
+        let data = self
+            .dailys_soa
+            .as_ref()
+            .ok_or_else(|| WbtError::NoneValue("dailys not computed".into()))?;
+        let names: Vec<&str> = data
+            .sym_ids
+            .iter()
+            .map(|&id| data.symbol_dict[id as usize].as_str())
+            .collect();
+        Ok(df!("symbol" => names, "return" => &data.ret)?)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn pair_distribution(&mut self) -> Result<DataFrame, WbtError> {
+        self.ensure_agg_pairs()?;
+        let rows = self
+            .agg_pairs_cache
+            .as_ref()
+            .ok_or_else(|| WbtError::NoneValue("pairs not computed".into()))?;
+        let directions: Vec<_> = rows.iter().map(|r| r.dir).collect();
+        let profits: Vec<_> = rows.iter().map(|r| r.profit_bp).collect();
+        let bars: Vec<_> = rows.iter().map(|r| r.hold_bars).collect();
+        Ok(df!("交易方向" => directions, "盈亏比例" => profits, "持仓K线数" => bars)?)
+    }
+
     /// 确保聚合开平记录已计算并缓存（aggregated_pairs / key_trades 共用，聚合只跑一次）。
     fn ensure_agg_pairs(&mut self) -> Result<bool, WbtError> {
         if self.pairs_soa.is_none() {
@@ -287,7 +452,7 @@ impl WeightBacktest {
         Ok(true)
     }
 
-    /// 聚合去重后的开平记录表（按 `(symbol, 开仓时间, 平仓时间)` 聚合，记 `count`）。
+    /// 聚合去重后的开平记录表（按 `(symbol, 开仓时间, 平仓时间, 方向)` 聚合，记 `count`）。
     pub fn aggregated_pairs_df(&mut self) -> Result<Option<DataFrame>, WbtError> {
         if !self.ensure_agg_pairs()? {
             return Ok(None);
@@ -304,16 +469,20 @@ impl WeightBacktest {
         }
         let soa = self.pairs_soa.as_ref().unwrap();
         let agg = self.agg_pairs_cache.as_ref().unwrap();
-        Ok(Some(key_trades::key_trades_to_df(soa, agg, top)?))
+        let segments = self
+            .holding_segments
+            .get_or_insert_with(|| key_trades::merge_holding_segments(agg));
+        Ok(Some(key_trades::segments_to_df(soa, segments, top)?))
     }
 
     /// 按需构建年度收益长表：`[year, symbol, return]`
     ///
-    /// 基于 `daily_return_df()` 的宽表按年聚合；`total` 列作为 `symbol="total"` 行保留。
-    /// `min_days` 为每年最少交易日数量，不足的 `(year, symbol)` 组合跳过。
+    /// Scan the existing (symbol, date) runs instead of transposing to S × D.
     pub fn yearly_return_df(&mut self, min_days: usize) -> Result<DataFrame, WbtError> {
-        let wide = self.daily_return_df()?;
-        yearly_return::compute_yearly_returns(wide, min_days)
+        let (Some(d), Some(report)) = (&self.dailys_soa, &self.report) else {
+            return Err(WbtError::NoneValue("report not computed yet".into()));
+        };
+        yearly_return::from_runs(d, &report.daily_totals, min_days)
     }
 
     /// 按需构建 alpha DataFrame：策略腿复用组合日收益，基准保留每日有效品种等权均值。
@@ -367,10 +536,19 @@ impl WeightBacktest {
             }
         }
 
+        df = df.select(["dt", "symbol", "weight", "price"])?;
         let symbols = df.column("symbol")?.as_materialized_series();
         let symbols = symbols
             .str()
             .map_err(|_| WbtError::InvalidInput("column 'symbol' must contain strings".into()))?;
+        if symbols
+            .into_no_null_iter()
+            .any(|s| matches!(s, "date" | "total"))
+        {
+            return Err(WbtError::InvalidInput(
+                "symbol names 'date' and 'total' are reserved for daily_return".into(),
+            ));
+        }
         if symbols.into_no_null_iter().any(|s| s.trim().is_empty()) {
             return Err(WbtError::InvalidInput(
                 "column 'symbol' must not contain empty strings".into(),
@@ -393,6 +571,9 @@ impl WeightBacktest {
                     "column '{name}' must contain only finite values (no NaN or infinity)"
                 )));
             }
+            if name == "price" && values.f64()?.into_no_null_iter().any(|v| v == 0.0) {
+                return Err(WbtError::InvalidInput("price must be non-zero".into()));
+            }
             df.replace(name, values.into())?;
         }
         Ok(df)
@@ -411,63 +592,100 @@ impl WeightBacktest {
         Ok(unique_symbols)
     }
 
-    fn sort_by_dt(df: DataFrame) -> Result<DataFrame, WbtError> {
-        df.lazy()
-            .sort(
-                ["dt"],
-                SortMultipleOptions::default().with_order_descending(false),
-            )
-            .collect()
-            .map_err(|e| anyhow::anyhow!("Failed to sort by dt: {e}").into())
-    }
-
-    /// 将 DataFrame 中的 `dt` 列转换为 datetime 格式
+    /// Preserve Arrow timestamp resolution. Bare integers denote Unix seconds.
     pub(crate) fn convert_datetime(mut df: DataFrame) -> Result<DataFrame, WbtError> {
-        let dt_col = df.column("dt")?.as_materialized_series().clone();
-        let dt_type = dt_col.dtype().clone();
-
-        match &dt_type {
-            DataType::Datetime(TimeUnit::Nanoseconds, _) => Ok(Self::sort_by_dt(df)?),
-            DataType::Datetime(TimeUnit::Milliseconds, _) => {
-                let dt_cast = dt_col.cast(&DataType::Datetime(TimeUnit::Milliseconds, None))?;
-                let _ = df.replace("dt", dt_cast.into())?;
-                Ok(Self::sort_by_dt(df)?)
-            }
+        let dt = df.column("dt")?.as_materialized_series();
+        match dt.dtype() {
+            DataType::Datetime(_, _) => (),
             DataType::Int64 => {
-                let parsed_col = dt_col
+                let ticks = dt
                     .i64()?
-                    .into_iter()
-                    .map(|opt_ts| opt_ts.map(|ts| ts * 1000));
-                let dt_s = Series::from_iter(parsed_col)
-                    .cast(&DataType::Datetime(TimeUnit::Milliseconds, None))?;
-                let _ = df.replace("dt", dt_s.into())?;
-                Ok(Self::sort_by_dt(df)?)
+                    .into_no_null_iter()
+                    .map(|ts| {
+                        ts.checked_mul(1000)
+                            .ok_or_else(|| WbtError::InvalidInput("dt seconds overflow".into()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                df.replace(
+                    "dt",
+                    Int64Chunked::from_vec("dt".into(), ticks)
+                        .into_datetime(TimeUnit::Milliseconds, None)
+                        .into_series()
+                        .into(),
+                )?;
             }
             DataType::String => {
-                let df = df
-                    .lazy()
-                    .with_column(col("dt").str().to_datetime(
-                        Some(TimeUnit::Milliseconds),
-                        None,
-                        StrptimeOptions {
-                            format: Some("%Y-%m-%d %H:%M:%S".into()),
-                            strict: true,
-                            exact: false,
-                            cache: true,
-                        },
-                        lit("raise"),
-                    ))
-                    .sort(
-                        ["dt"],
-                        SortMultipleOptions::default().with_order_descending(false),
-                    )
-                    .collect()
-                    .context("Failed to convert datetime")?;
-
-                Ok(df)
+                let precision = dt
+                    .str()?
+                    .into_no_null_iter()
+                    .filter_map(|s| s.split_once('.').map(|(_, f)| f.len()))
+                    .max()
+                    .unwrap_or(0);
+                let unit = match precision {
+                    0..=3 => TimeUnit::Milliseconds,
+                    4..=6 => TimeUnit::Microseconds,
+                    7..=9 => TimeUnit::Nanoseconds,
+                    _ => {
+                        return Err(WbtError::InvalidInput(
+                            "dt exceeds nanosecond precision".into(),
+                        ));
+                    }
+                };
+                // Polars' string -> ns conversion can wrap dates outside
+                // 1677..2262. Check the representable tick range before casting.
+                let mut cache = hashbrown::HashMap::new();
+                let mut ticks = Vec::with_capacity(dt.len());
+                for text in dt.str()?.into_no_null_iter() {
+                    let tick = match cache.get(text) {
+                        Some(&v) => v,
+                        None => {
+                            let instant =
+                                chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+                                    .map_err(|e| {
+                                        WbtError::InvalidInput(format!("invalid dt: {e}"))
+                                    })?
+                                    .and_utc();
+                            let value = match unit {
+                                TimeUnit::Milliseconds => instant.timestamp_millis(),
+                                TimeUnit::Microseconds => instant.timestamp_micros(),
+                                TimeUnit::Nanoseconds => {
+                                    instant.timestamp_nanos_opt().ok_or_else(|| {
+                                        WbtError::InvalidInput("dt outside nanosecond range".into())
+                                    })?
+                                }
+                            };
+                            if cache.len() < 65_536 {
+                                cache.insert(text, value);
+                            }
+                            value
+                        }
+                    };
+                    ticks.push(tick);
+                }
+                drop(cache);
+                df.replace(
+                    "dt",
+                    Int64Chunked::from_vec("dt".into(), ticks)
+                        .into_datetime(unit, None)
+                        .into_series()
+                        .into(),
+                )?;
             }
-            _ => Err(anyhow::anyhow!("Unsupported datetime type: {:?}", dt_type).into()),
+            other => return Err(anyhow::anyhow!("Unsupported datetime type: {other:?}").into()),
         }
+        let dt = df.column("dt")?.datetime()?;
+        let ticks_per_day = native_engine::ticks_per_day(dt.time_unit());
+        // Python date and the public YYYYMMDD keys support years 1..=9999.
+        if dt.null_count() > 0
+            || dt.phys.into_no_null_iter().any(|x| {
+                x == i64::MIN || !(-719162..=2932896).contains(&x.div_euclid(ticks_per_day))
+            })
+        {
+            return Err(WbtError::InvalidInput(
+                "dt must be a valid date in years 1..9999".into(),
+            ));
+        }
+        Ok(df)
     }
 
     /// 四舍五入 DataFrame 中的 `weight` 列，保留指定小数位
@@ -479,7 +697,15 @@ impl WeightBacktest {
             .into_iter()
             .map(|opt| opt.map(|val| (val * scale).round() / scale))
             .collect::<Float64Chunked>();
-        let _ = df.replace("weight", rounded.into_series().into())?;
+        if rounded
+            .into_no_null_iter()
+            .any(|w| (w * scale).abs() >= i64::MAX as f64)
+        {
+            return Err(WbtError::InvalidInput(
+                "weight exceeds representable lot count at this digits setting".into(),
+            ));
+        }
+        df.replace("weight", rounded.into_series().into())?;
         Ok(())
     }
 }
@@ -793,11 +1019,14 @@ mod tests {
         wb.dailys_df().unwrap();
         wb.pairs_df().unwrap();
         wb.aggregated_pairs_df().unwrap();
+        wb.key_trades_df(3).unwrap();
+        assert!(wb.holding_segments.is_some());
         wb.backtest(Some(1), WeightType::CS, 365).unwrap();
         assert!(wb.daily_return_cache.is_none());
         assert!(wb.dailys_cache.is_none());
         assert!(wb.pairs_cache.is_none());
         assert!(wb.agg_pairs_cache.is_none());
+        assert!(wb.holding_segments.is_none());
         assert_eq!(wb.yearly_days(), 365);
         let mut fresh = WeightBacktest::new(raw_example_data(), 2, None).unwrap();
         fresh.backtest(Some(1), WeightType::CS, 365).unwrap();
@@ -810,6 +1039,24 @@ mod tests {
             wb.report().unwrap().stats.daily_performance,
             fresh.report().unwrap().stats.daily_performance
         );
+    }
+
+    #[test]
+    fn read_only_symbol_rows_do_not_force_an_eager_report() {
+        let mut wb = WeightBacktest::new(raw_example_data(), 2, None).unwrap();
+        wb.backtest(Some(1), WeightType::TS, 252).unwrap();
+        let daily = wb.symbol_rows("DLi9001", false).unwrap().1;
+        let pairs = wb.symbol_rows("DLi9001", true).unwrap().1;
+        wb.yearly_return_df(1).unwrap();
+        assert!(
+            wb.daily_return_cache.is_none()
+                && wb.dailys_cache.is_none()
+                && wb.pairs_cache.is_none()
+        );
+        let report = wb.report_with_symbols().unwrap();
+        assert!(daily.height() > 0);
+        assert!(daily.equals_missing(&report.symbols[0].daily));
+        assert!(pairs.equals_missing(&report.symbols[0].pair));
     }
 
     #[test]
