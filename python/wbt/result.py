@@ -15,7 +15,7 @@ from __future__ import annotations
 import datetime as _dt
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import cached_property
 from types import MappingProxyType
@@ -38,18 +38,68 @@ logger = logging.getLogger(__name__)
 _CURVE_KEYS = ("多空", "多头", "空头", "基准", "超额")
 
 
+@dataclass(frozen=True, slots=True)
+class _FrozenArray:
+    # WRITEABLE=False protects the data, not ndarray.shape, dtype or strides.
+    # Never expose a shared ndarray (even via .base) to a snapshot reader.
+    data: bytes
+    shape: tuple[int, ...]
+    dtype: np.dtype
+
+
+class _ArrayTuple(tuple):
+    """Only sequences containing arrays need fresh views, not ordinary cached tuples."""
+
+
+def _snapshot_view(value: Any) -> Any:
+    if isinstance(value, _FrozenArray):
+        return np.ndarray(value.shape, dtype=value.dtype, buffer=value.data)
+    if isinstance(value, _ArrayTuple):
+        return tuple(map(_snapshot_view, value))
+    return value
+
+
+class _ArrayFields:
+    """Read frozen array fields as fresh, zero-copy NumPy views."""
+
+    def __getattribute__(self, name: str) -> Any:
+        return _snapshot_view(object.__getattribute__(self, name))
+
+
+class _ArrayMapping(Mapping):
+    """Apply the same isolation to individual lookups, e.g. pairs_dist.holds[side]."""
+
+    def __init__(self, data: Mapping) -> None:
+        self._data = data
+
+    def __getitem__(self, key: Any) -> Any:
+        return _snapshot_view(self._data[key])
+
+    def __iter__(self) -> Iterator:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def copy(self) -> dict:
+        return dict(self)
+
+
 def _freeze(value: Any) -> Any:
     """Detach and freeze nested snapshot values; wire exports remain ordinary JSON values."""
     if isinstance(value, np.ndarray):
-        # Immutable bytes prevent callers from re-enabling writes on numeric arrays.
-        if not value.dtype.hasobject:
-            return np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
-        # Text arrays can use a fixed-width Unicode dtype and the same immutable buffer.
-        return _freeze(value.astype(str))
+        # Object arrays contain pointers; freeze text as fixed-width Unicode instead.
+        if value.dtype.hasobject:
+            value = value.astype(str)
+        return _FrozenArray(value.tobytes(), value.shape, value.dtype)
     if isinstance(value, Mapping):
-        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+        data = {key: _freeze(item) for key, item in value.items()}
+        if any(isinstance(v, (_FrozenArray, _ArrayTuple)) for v in data.values()):
+            return MappingProxyType(_ArrayMapping(data))
+        return MappingProxyType(data)
     if isinstance(value, (list, tuple)):
-        return tuple(_freeze(item) for item in value)
+        items = tuple(map(_freeze, value))
+        return _ArrayTuple(items) if any(isinstance(v, (_FrozenArray, _ArrayTuple)) for v in items) else items
     if is_dataclass(value) and not isinstance(value, type):
         return replace(value, **{field.name: _freeze(getattr(value, field.name)) for field in fields(value)})
     return value
@@ -68,7 +118,7 @@ class _snapshot_cached_property(cached_property):  # noqa: N801
 
 
 @dataclass(frozen=True)
-class Curve:
+class Curve(_ArrayFields):
     """一条收益曲线（原始口径）。三序列与 BacktestResult.dates 等长、一一对应。"""
 
     daily: np.ndarray
@@ -77,7 +127,7 @@ class Curve:
 
 
 @dataclass(frozen=True)
-class ReturnDist:
+class ReturnDist(_ArrayFields):
     """日收益分布（单位：百分比）。"""
 
     values_pct: np.ndarray
@@ -86,7 +136,7 @@ class ReturnDist:
 
 
 @dataclass(frozen=True)
-class MonthlyHeatmap:
+class MonthlyHeatmap(_ArrayFields):
     """月度收益热力图（year × month）。"""
 
     years: list[int]
@@ -98,7 +148,7 @@ class MonthlyHeatmap:
 
 
 @dataclass(frozen=True)
-class SymbolReturns:
+class SymbolReturns(_ArrayFields):
     """品种累计收益（已按收益升序）。"""
 
     symbols: list[str]
@@ -135,7 +185,7 @@ class KeyTrades:
 
 
 @dataclass(frozen=True)
-class YearlyReturns:
+class YearlyReturns(_ArrayFields):
     """逐年绝对收益与超额收益（原始小数），三者按年份升序一一对应。"""
 
     years: list[int]
@@ -144,7 +194,7 @@ class YearlyReturns:
 
 
 @dataclass(frozen=True)
-class RollingMetrics:
+class RollingMetrics(_ArrayFields):
     """滚动窗口指标时间序列；以窗口结束日 ``edt`` 为 x 轴，各序列与之等长。"""
 
     window: int
@@ -207,7 +257,7 @@ def _json_safe(obj: Any) -> Any:
     return str(obj)
 
 
-class BacktestResult:
+class BacktestResult(_ArrayFields):
     """绘图与审核页面的统一输入。轻量字段构造期算好，重字段按需。"""
 
     def __setattr__(self, name: str, value: Any) -> None:

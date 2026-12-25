@@ -264,3 +264,25 @@ def test_snapshot_wire_cache_isolated_by_format_and_mode():
         envelope = json.loads(before)
         assert envelope == msgpack.unpackb(snapshot.to_msgpack(full=full), raw=False)
         assert ("verdict" in envelope["payload"]) is full
+
+
+@pytest.mark.filterwarnings("ignore:Setting the shape on a NumPy array:DeprecationWarning")
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("warm", [False, True])
+def test_curve_reshape_cannot_diverge_from_wire_payload(full, warm):
+    import msgpack
+
+    frame = _frame((1.0, 1.0, 0.0), (100.0, 101.0, 103.02))
+    result = wbt.WeightBacktest(frame, fee_rate=0.0).to_result()
+    if warm:
+        result.to_json(full=full)
+        result.to_msgpack(full=full)
+
+    # A read-only NumPy buffer alone does not prevent in-place metadata changes.
+    daily = result.curves["多空"].daily
+    daily.shape = (1, 2)
+    assert result.curves["多空"].daily.shape == (2,)
+    payload = result.to_dict(full=full)
+    assert payload["curves"]["多空"]["daily"] == pytest.approx([0.01, 0.02])
+    assert json.loads(result.to_json(full=full))["payload"] == payload
+    assert msgpack.unpackb(result.to_msgpack(full=full), raw=False)["payload"] == payload
