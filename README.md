@@ -43,6 +43,14 @@ wbt 建立在一条**统一回测原理**上：给定 `(dt, symbol, weight, pric
 - 策略相对基准的超额（alpha）分析。
 - pandas、polars、文件输入等多种数据通路。
 
+### 时间、分段与输入约束
+
+- 回测中每个 `(symbol, dt)` 必须唯一，`dt` 支持毫秒、微秒、纳秒时间戳，整数为 Unix 秒。字符串使用 `YYYY-MM-DD HH:MM:SS`，可带至多 9 位小数。各品种按时间排序；有时区的时间戳按 UTC 日分桶。`持仓天数` 为实际经过的完整 24 小时数。`date`、`total` 是宽表保留名，`symbol` 可以作为品种名。
+- `yearly_days` 必须为正，费率、权重和价格须有限；零价格、量化手数溢出、无法无损表示的时间戳会报错。`daily_performance`、`top_drawdowns` 拒绝非有限收益；滚动指标保留缺失收益填零的约定，`window` 不能为负。持仓风险仍沿用最后一个非缺失权重。
+- `segment_stats()` 的默认范围包括初始权重和首日开仓，展示起止日期仍取收益日。显式传入的边界是闭区间，交易的开仓、平仓都须落在区间内。`kind` 只能取 `多空`、`多头`、`空头`。`交易次数` 是按 `digits` 还原的平仓权重，年化前不再预先舍入到两位。
+- 快照归一化曲线按总体标准差（`ddof=0`）缩放。任一腿年化波动率低于 `1e-12` 时，相关超额曲线置零，审核不能据此通过。没有收益日的快照返回空曲线，审核结果为未通过。原始 `alpha` 不做归一化。
+- Rust `report()` 默认不构建分品种明细。读取单个品种用 `symbol_rows(symbol, pairs)`；如需填充 `SymbolsReport.daily` 和 `.pair`，显式调用 `report_with_symbols()`。`Report.daily_return` 只有 `date/total`。`try_period_win_rates` 对不等长序列返回错误。
+
 ## 非目标
 
 - 逐笔撮合与盘口微观结构仿真。
@@ -188,7 +196,7 @@ Python 侧支持输入：
 - wb.alpha / wb.alpha_stats：相对基准超额分析。
   `alpha['策略']` 与 `daily_return.total` 使用同一组合日收益（ts 取当日有效品种均值，cs 求和）；基准在两种模式下均为等权均值，超额=策略−基准。审核年度/近期绝对收益按同一组合序列单利求和，手算示例见 [组合收益口径](docs/portfolio_returns.md)。
 - wb.pairs：交易对级别评估数据。
-- wb.aggregated_pairs / wb.key_trades(top=3)：按 (品种, 开仓时间, 平仓时间) 聚合去重的开平记录，以及每年最赚/最亏各 N 笔关键交易（Rust 计算）。
+- wb.aggregated_pairs / wb.key_trades(top=3)：按 (品种, 开仓时间, 平仓时间, 方向) 聚合去重的开平记录，以及每年最赚/最亏各 N 笔关键交易（Rust 计算）。
 - wb.to_result(target_vol=0.20) → BacktestResult：绘图与审核页面的标准输入数据对象（详见下文「可视化」）。
 - wb.segment_stats(...)：任意时间区间统计。
 - wb.long_alpha_stats：波动率调整后的多头超额指标。
