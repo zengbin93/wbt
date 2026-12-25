@@ -95,6 +95,12 @@ def _build_phase_arrays(n: int) -> tuple[np.ndarray, np.ndarray]:
     volatilities = np.empty(n)
     idx = 0
 
+    # For one to three bars every truncated phase is empty. Use the first
+    # phase without changing any existing (longer) deterministic sequence.
+    if not any(int(n * p["length"]) for p in MARKET_PHASES):
+        trends.fill(MARKET_PHASES[0]["trend"])
+        volatilities.fill(MARKET_PHASES[0]["volatility"])
+        return trends, volatilities
     while idx < n:
         for phase in MARKET_PHASES:
             phase_len = int(n * phase["length"])
@@ -130,10 +136,12 @@ def mock_symbol_kline(
     Raises:
         ValueError: 当 freq 不在支持的频率列表中时抛出
     """
+    return _simulate(symbol, seed, *_market_grid(freq, sdt, edt))
+
+
+def _market_grid(freq: str, sdt: str, edt: str):
     if freq not in SUPPORTED_FREQS:
         raise ValueError(f"不支持的频率: {freq}。支持的频率: {', '.join(SUPPORTED_FREQS)}")
-
-    rng = np.random.default_rng(seed + _stable_symbol_offset(symbol))
 
     start_date = pd.to_datetime(sdt, format="%Y%m%d")
     end_date = pd.to_datetime(edt, format="%Y%m%d")
@@ -148,9 +156,6 @@ def mock_symbol_kline(
         dates = _generate_trading_dates(start_date, end_date, freq_minutes)
 
     n = len(dates)
-    if n == 0:
-        return pd.DataFrame(columns=["dt", "symbol", "open", "close", "high", "low", "vol", "amount"])
-
     # ---------- 向量化计算市场阶段 ----------
     trends, volatilities = _build_phase_arrays(n)
 
@@ -168,6 +173,24 @@ def mock_symbol_kline(
         cycle_factors = np.sin(i_arr / 120) * 0.0005
         annual_cycles = np.sin(i_arr / (365 * TRADING_MINUTES_PER_DAY)) * 0.0002
 
+    return dates, freq_minutes, trends, volatilities, cycle_factors, annual_cycles
+
+
+def _simulate(
+    symbol: str,
+    seed: int,
+    dates: pd.DatetimeIndex,
+    freq_minutes: int,
+    trends: np.ndarray,
+    volatilities: np.ndarray,
+    cycle_factors: np.ndarray,
+    annual_cycles: np.ndarray,
+) -> pd.DataFrame:
+    n = len(dates)
+    if not n:
+        return pd.DataFrame(columns=["dt", "symbol", "open", "close", "high", "low", "vol", "amount"])
+    rng = np.random.default_rng(seed + _stable_symbol_offset(symbol))
+    is_daily = freq_minutes == 0
     # ---------- 向量化生成收益率和价格 ----------
     noise = rng.normal(0, 1, n) * volatilities
     returns = trends + cycle_factors + annual_cycles + noise
@@ -241,7 +264,8 @@ def mock_weights(
         包含K线数据和权重列的DataFrame，额外列包括 weight, price
     """
     rng = np.random.default_rng(seed)
-    frames = [mock_symbol_kline(symbol, freq=freq, sdt=sdt, edt=edt, seed=seed) for symbol in symbols]
+    grid = _market_grid(freq, sdt, edt)
+    frames = [_simulate(symbol, seed, *grid) for symbol in symbols]
     df = pd.concat(frames, ignore_index=True)
     n = len(df)
     magnitudes = np.clip(rng.normal(0.5, 0.5, n), 0, 1)

@@ -27,12 +27,15 @@ def rolling_daily_performance(
     :param min_periods: 预热跳过的行数（前 min_periods 个 edt 不出结果，从第 min_periods+1 行开始计算）
     :param yearly_days: 年度交易日数；None 时由 Rust 调 cal_yearly_days 推断
     """
+    if window < 0 or min_periods < 0 or (yearly_days is not None and yearly_days <= 0):
+        raise ValueError("window and min_periods must be non-negative and yearly_days positive")
     if isinstance(df.index, pd.DatetimeIndex):
         work = pd.DataFrame({"dt": df.index, ret_col: df[ret_col].values})
     else:
         work = df[["dt", ret_col]].copy()
         work["dt"] = pd.to_datetime(work["dt"])
 
+    work[ret_col] = work[ret_col].astype(float)
     data = pandas_to_arrow_bytes(work)
     out_bytes = _rolling_rs(data, ret_col, window, min_periods, yearly_days)
     return arrow_bytes_to_pd_df(out_bytes)

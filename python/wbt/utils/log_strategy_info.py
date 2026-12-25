@@ -13,25 +13,22 @@ def log_strategy_info(strategy: str, df: pd.DataFrame) -> None:
         logger.warning(f"策略 {strategy} 数据为空！")
         return
 
-    df = df.copy()
-    df["dt"] = pd.to_datetime(df["dt"])
-    df = df.sort_values(["symbol", "dt"]).reset_index(drop=True)
+    df = df.loc[:, [c for c in ("dt", "symbol", "weight") if c in df]].assign(dt=pd.to_datetime(df["dt"]))
 
     logger.info(f"策略 {strategy} 数据详情：")
     logger.info(f"  总记录数: {len(df)}")
     logger.info(f"  时间范围: {df['dt'].min()} ~ {df['dt'].max()}; 时间点数: {df['dt'].nunique()}")
     logger.info(f"  品种数量: {df['symbol'].nunique()}")
     logger.info("  品种详情:")
-    for symbol in sorted(df["symbol"].unique()):
-        sub = df[df["symbol"] == symbol]
-        if "weight" in sub.columns:
-            ws = sub["weight"].describe()
-            logger.info(
-                f"    {symbol}: 记录数={len(sub)}, 时间={sub['dt'].min()}~{sub['dt'].max()}, "
-                f"权重范围=[{ws['min']:.3f}, {ws['max']:.3f}], 平均={ws['mean']:.3f}"
-            )
-        else:
-            logger.info(f"    {symbol}: 记录数={len(sub)}, 时间={sub['dt'].min()}~{sub['dt'].max()}")
+    measures = {"rows": ("dt", "size"), "first": ("dt", "min"), "last": ("dt", "max")}
+    if "weight" in df.columns:
+        measures.update(low=("weight", "min"), high=("weight", "max"), avg=("weight", "mean"))
+    summary = df.groupby("symbol", observed=True).agg(**measures)
+    for row in summary.itertuples():
+        message = f"    {row.Index}: 记录数={row.rows}, 时间={row.first}~{row.last}"
+        if "weight" in df.columns:
+            message += f", 权重范围=[{row.low:.3f}, {row.high:.3f}], 平均={row.avg:.3f}"
+        logger.info(message)
 
     if "weight" in df.columns:
         null_w = int(df["weight"].isnull().sum())
