@@ -74,6 +74,9 @@ def fmt_value(key: str, v: object) -> str:
     k = str(key)
     if any(t in k for t in _YEAR_KEYS):
         return f"{v:.0f}"
+    if "交易次数" in k:
+        # Equivalent closed weight can be smaller than a single unit.
+        return f"{v:,.10f}".rstrip("0").rstrip(".")
     if any(t in k for t in _COUNT_KEYS):
         return f"{v:,.0f}"
     if "单笔收益" in k:  # BP 单位
@@ -93,6 +96,23 @@ def add_year_boundaries(
 ) -> None:
     """在每年起始位置画竖直分隔线；``year_starts`` 直接来自 BacktestResult。"""
     if year_starts is None or len(year_starts) == 0:
+        return
+    if row is None and col is None and len(fig.data):
+        # One layout update rather than a full shape rebuild per year.
+        shapes = [
+            {
+                "type": "line",
+                "x0": dt,
+                "x1": dt,
+                "y0": 0,
+                "y1": 1,
+                "xref": "x",
+                "yref": "y domain",
+                "line": {"dash": "dash", "color": "rgba(100,100,100,0.4)", "width": 1},
+            }
+            for dt in year_starts
+        ]
+        fig.layout.shapes = (*fig.layout.shapes, *shapes)
         return
     for dt in year_starts:
         fig.add_vline(

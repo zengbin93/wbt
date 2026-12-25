@@ -69,15 +69,34 @@ def _require_msgpack():
     return msgpack
 
 
+def _encode(result: BacktestResult, full: bool, codec: str) -> bytes:
+    from wbt.result import BacktestResult
+
+    # Only sealed native snapshots are immutable. Never cache a custom
+    # to_dict() or a mutable payload. Bound retained bytes per snapshot.
+    cacheable = type(result) is BacktestResult and type(full) is bool and "to_dict" not in vars(result)
+    key = (codec, FORMAT_VERSION, full)
+    cache = vars(result).get("_wire_bytes", {}) if cacheable else {}
+    if key in cache:
+        return cache[key]
+    envelope = _envelope(result, full=full)
+    if codec == "msgpack":
+        encoded = cast(bytes, _require_msgpack().packb(envelope, use_bin_type=True))
+    else:
+        encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    if cacheable and sum(map(len, cache.values())) + len(encoded) <= 4 * 1024 * 1024:
+        vars(result)["_wire_bytes"] = {**cache, key: encoded}
+    return encoded
+
+
 def to_msgpack(result: BacktestResult, *, full: bool = True) -> bytes:
     """把 ``BacktestResult`` 编码为 MessagePack 字节。"""
-    msgpack = _require_msgpack()
-    return cast(bytes, msgpack.packb(_envelope(result, full=full), use_bin_type=True))
+    return _encode(result, full, "msgpack")
 
 
 def to_json(result: BacktestResult, *, full: bool = True) -> bytes:
     """把 ``BacktestResult`` 编码为 UTF-8 JSON 字节。"""
-    return json.dumps(_envelope(result, full=full), ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    return _encode(result, full, "json")
 
 
 def dump_msgpack(result: BacktestResult, path: str | Path, *, full: bool = True) -> None:
@@ -124,7 +143,14 @@ def assert_payload_equal(left: Any, right: Any, path: str = "payload") -> None:
 
 
 def _envelope(result: BacktestResult, *, full: bool) -> dict[str, Any]:
-    payload = _normalize_payload(result.to_dict(full=full))
+    from wbt.result import BacktestResult
+
+    payload = result.to_dict(full=full)
+    if type(result) is BacktestResult and "to_dict" not in vars(result):
+        # BacktestResult.to_dict has already normalized its entire tree.
+        _validate_json_value(payload)
+    else:
+        payload = _normalize_payload(payload)
     _validate_payload(payload, full)
     return {
         "format": FORMAT,
@@ -145,23 +171,34 @@ def _normalize_payload(payload: Any) -> dict[str, Any]:
 
 
 def _validate_json_value(value: Any, path: str = "payload") -> None:
-    if value is None or isinstance(value, (bool, str, int)):
-        return
-    if isinstance(value, float):
-        if math.isfinite(value):
+    # Keep components on a stack; format a path only if validation fails.
+    parts: list[str | int] = []
+
+    def location() -> str:
+        return path + "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in parts)
+
+    def visit(item: Any) -> None:
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError(f"non-finite float at {location()}")
+        elif item is None or isinstance(item, (bool, str, int)):
             return
-        raise ValueError(f"non-finite float at {path}")
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            _validate_json_value(item, f"{path}[{index}]")
-        return
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError(f"object key at {path} must be a string, got {type(key).__name__}")
-            _validate_json_value(item, f"{path}.{key}")
-        return
-    raise TypeError(f"unsupported JSON value at {path}: {type(value).__name__}")
+        elif isinstance(item, list):
+            for index, child in enumerate(item):
+                parts.append(index)
+                visit(child)
+                parts.pop()
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    raise TypeError(f"object key at {location()} must be a string, got {type(key).__name__}")
+                parts.append(key)
+                visit(child)
+                parts.pop()
+        else:
+            raise TypeError(f"unsupported JSON value at {location()}: {type(item).__name__}")
+
+    visit(value)
 
 
 def _unwrap(envelope: Any) -> dict[str, Any]:
