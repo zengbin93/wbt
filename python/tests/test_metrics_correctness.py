@@ -578,7 +578,13 @@ class TestSegmentStats:
         if len(pairs) > 0 and "开仓时间" in pairs.columns:
             pairs["open_dk"] = pd.to_datetime(pairs["开仓时间"]).dt.strftime("%Y%m%d").astype(int)
             pairs["close_dk"] = pd.to_datetime(pairs["平仓时间"]).dt.strftime("%Y%m%d").astype(int)
-            p_mask = (pairs["open_dk"] >= actual_sdt) & (pairs["close_dk"] <= actual_edt)
+            # Missing bounds include the initial position, even if the return
+            # calendar only starts on the following day.
+            p_mask = pd.Series(True, index=pairs.index)
+            if sdt is not None:
+                p_mask &= pairs["open_dk"] >= sdt
+            if edt is not None:
+                p_mask &= pairs["close_dk"] <= edt
             # Filter by direction
             if kind == "多头":
                 p_mask &= pairs["交易方向"] == "多头"
@@ -604,9 +610,10 @@ class TestSegmentStats:
     # ------------------------------------------------------------------
 
     def test_full_range_matches_stats(self, bt: WeightBacktest) -> None:
-        """Full segment returns match stats; trades use the effective return dates."""
+        """Full segment returns match stats; trades include positions opened on the first bar."""
         stats = bt.stats
         seg = bt.segment_stats()
+        assert seg == stats
         ref = self._python_segment(bt, None, None, "多空")
         assert seg["绝对收益"] == pytest.approx(stats["绝对收益"], abs=0.001)
         assert seg["年化收益"] == pytest.approx(stats["年化收益"], abs=0.001)
@@ -617,7 +624,7 @@ class TestSegmentStats:
         assert seg["日胜率"] == pytest.approx(stats["日胜率"], abs=0.001)
 
     def test_full_range_long_matches_long_stats(self, bt: WeightBacktest) -> None:
-        """Full long segment trades use the effective return dates."""
+        """Full long segment trades include positions opened on the first bar."""
         seg = bt.segment_stats(kind="多头")
         ls = bt.long_stats
         ref = self._python_segment(bt, None, None, "多头")
@@ -626,7 +633,7 @@ class TestSegmentStats:
         assert seg["交易胜率"] == pytest.approx(ref["trade_wr"], abs=0.001)
 
     def test_full_range_short_matches_short_stats(self, bt: WeightBacktest) -> None:
-        """Full short segment trades use the effective return dates."""
+        """Full short segment trades include positions opened on the first bar."""
         seg = bt.segment_stats(kind="空头")
         ss = bt.short_stats
         ref = self._python_segment(bt, None, None, "空头")

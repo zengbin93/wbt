@@ -31,7 +31,9 @@ pub fn compute_yearly_returns(wide_df: &DataFrame, min_days: usize) -> Result<Da
     let mut years: Vec<i32> = Vec::with_capacity(date_ca.len());
     for opt in date_ca.physical().iter() {
         let days = opt.ok_or_else(|| WbtError::NoneValue("date column contains null".into()))?;
-        let nd = epoch + chrono::Duration::days(days as i64);
+        let nd = epoch
+            .checked_add_signed(chrono::Duration::days(days as i64))
+            .ok_or_else(|| WbtError::InvalidInput("date out of range".into()))?;
         years.push(nd.year());
     }
 
@@ -56,15 +58,16 @@ pub fn compute_yearly_returns(wide_df: &DataFrame, min_days: usize) -> Result<Da
 
     for sym in &symbol_cols {
         let ca = wide_df.column(sym)?.as_materialized_series().f64()?.clone();
-        let mut by_year: BTreeMap<i32, Vec<f64>> = BTreeMap::new();
+        let mut by_year: BTreeMap<i32, (usize, f64)> = BTreeMap::new();
         for (i, opt_r) in ca.iter().enumerate() {
             if let Some(r) = opt_r {
-                by_year.entry(years[i]).or_default().push(r);
+                let cell = by_year.entry(years[i]).or_default();
+                cell.0 += 1;
+                cell.1 += r;
             }
         }
-        for (year, rs) in by_year {
-            if rs.len() >= min_days {
-                let yearly_ret: f64 = rs.iter().sum();
+        for (year, (count, yearly_ret)) in by_year {
+            if count >= min_days {
                 out_years.push(year);
                 out_symbols.push(sym.clone());
                 out_returns.push(yearly_ret);
@@ -89,6 +92,56 @@ pub fn compute_yearly_returns(wide_df: &DataFrame, min_days: usize) -> Result<Da
         Series::new("return".into(), sorted_returns).into_column(),
     ])
     .map_err(WbtError::Polars)
+}
+
+/// Both native streams are already ordered. Keep the original per-cell summation order.
+pub(super) fn from_runs<'a>(
+    d: &'a super::native_engine::DailysSoA,
+    t: &super::native_engine::DailyTotals,
+    min_days: usize,
+) -> Result<DataFrame, WbtError> {
+    use super::native_engine::dt_to_date_key_fast;
+    let mut rows: Vec<(i32, &str, f64)> = Vec::new();
+    let mut flush = |y: i32, s: &'a str, n: usize, sum: f64| {
+        if n > 0 && n >= min_days {
+            rows.push((y, s, sum));
+        }
+    };
+    let mut last = None;
+    let (mut count, mut sum) = (0usize, 0.0);
+    for (i, &tick) in d.date_ticks.iter().enumerate() {
+        let key = (
+            d.sym_ids[i] as usize,
+            dt_to_date_key_fast(tick, d.time_unit) / 10_000,
+        );
+        if last != Some(key) {
+            if let Some((sid, y)) = last {
+                flush(y, &d.symbol_dict[sid], count, sum);
+            }
+            last = Some(key);
+            count = 0;
+            sum = 0.0;
+        }
+        sum += d.ret[i];
+        count += 1;
+    }
+    if let Some((sid, y)) = last {
+        flush(y, &d.symbol_dict[sid], count, sum);
+    }
+    let mut i = 0;
+    while i < t.date_keys.len() {
+        let year = t.date_keys[i] / 10_000;
+        let start = i;
+        while i < t.date_keys.len() && t.date_keys[i] / 10_000 == year {
+            i += 1;
+        }
+        flush(year, "total", i - start, t.totals[start..i].iter().sum());
+    }
+    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let years: Vec<_> = rows.iter().map(|r| r.0).collect();
+    let names: Vec<_> = rows.iter().map(|r| r.1).collect();
+    let returns: Vec<_> = rows.iter().map(|r| r.2).collect();
+    Ok(df!("year"=>years,"symbol"=>names,"return"=>returns)?)
 }
 
 #[cfg(test)]

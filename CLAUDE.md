@@ -52,7 +52,7 @@ uv run --no-sync basedpyright                                         # 类型�
 - Python → Rust：`wbt._df_convert.pandas_to_arrow_bytes` / `polars_to_arrow_bytes` 编码为 IPC 字节，传给 `PyWeightBacktest.from_arrow` 等接口。
 - Rust → Python：`src/lib.rs::df_to_pyarrow` 把 polars DataFrame 写成 IPC 字节，Python 端再 `arrow_bytes_to_pd_df` 转回 pandas。
 - **新增任何 Rust 函数若返回表格数据，应延续这套模式**：参数收 `PyBytes`，返回 `PyBytes`。直接走 numpy 数组只用于纯数组（如 `daily_performance`）。
-- pandas→Arrow 时 `datetime64[*]` 列会被强转为 `datetime64[ms]`，因为 Rust polars 端不支持微秒精度。修改这块要同步看 `convert_datetime`（`src/core/mod.rs`）的接收类型分支。
+- pandas→Arrow 必须保留 `datetime64[ms/us/ns]` 的原始精度，不能统一降到毫秒。修改这块要同步看 `convert_datetime`（`src/core/mod.rs`）的接收类型分支。
 
 ### Rust 核心结构（`src/core/`）
 

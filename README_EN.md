@@ -43,6 +43,14 @@ The goals:
 - Strategy-vs-benchmark excess (alpha) analysis.
 - High-throughput computation from pandas, polars, or file inputs.
 
+### Time, segments and input contracts
+
+- A backtest requires unique `(symbol, dt)` pairs. Timestamps support ms, µs and ns; integers are Unix seconds. Strings use `YYYY-MM-DD HH:MM:SS` with up to nine fractional digits. Rows are sorted within each symbol; timezone-aware timestamps use UTC calendar days. Holding days are elapsed whole 24-hour intervals. `date` and `total` are reserved wide-table names; `symbol` is a valid asset name.
+- `yearly_days` must be positive; fees, weights and prices must be finite. Zero prices, lot-count overflow and unrepresentable timestamps are rejected. `daily_performance` and `top_drawdowns` reject non-finite returns. Rolling metrics still fill missing returns with zero and require a nonnegative window. Position risk still carries the last non-missing weight forward.
+- `segment_stats()` includes initial positions and trades opened on the first bar; labels still describe return dates. Explicit bounds are inclusive and apply to both trade endpoints. `kind` must be `多空`, `多头` or `空头`. Trade count is closed weight at the configured `digits` precision. Annualization uses unrounded volume.
+- Adjusted snapshot curves use population volatility (`ddof=0`). The curves, history and recent verdicts, and yearly excess returns all use the `target_vol` passed to `to_result` (default 20%). If either leg has annual volatility below `1e-12`, its excess curve is zero and the strategy cannot pass on that basis. Snapshots with no return days have empty curves and fail the verdict. Raw `alpha` is not volatility adjusted.
+- Rust `report()` does not materialize symbol details by default. Use `symbol_rows(symbol, pairs)` for one asset or `report_with_symbols()` to populate `SymbolsReport.daily` and `.pair`. `Report.daily_return` contains only `date/total`. `try_period_win_rates` requires valid, nondecreasing `YYYYMMDD` dates (years 1–9999, duplicates allowed), an equal number of finite returns, and positive `yearly_days`. Violations return `InvalidInput`.
+
 ## What wbt Is Not Trying To Solve
 
 - Tick-level order book simulation.
@@ -188,7 +196,7 @@ Invalid input raises a Python `ValueError` naming the column (including missing 
 - wb.alpha and wb.alpha_stats: strategy-vs-benchmark excess analysis.
   `alpha['策略']` uses the same portfolio daily returns as `daily_return.total` (TS: mean of active symbols; CS: sum). The benchmark remains an equal-weight mean in both modes, and excess = strategy − benchmark. Review yearly/recent absolute returns sum this same portfolio series. See the [worked example](docs/portfolio_returns.md) (Chinese).
 - wb.pairs: trade-pair table for per-trade evaluation.
-- wb.aggregated_pairs / wb.key_trades(top=3): open-close records deduplicated by (symbol, open time, close time), and the top-N best/worst trades per year (computed in Rust).
+- wb.aggregated_pairs / wb.key_trades(top=3): open-close records deduplicated by (symbol, open time, close time, direction), and the top-N best/worst trades per year (computed in Rust).
 - wb.to_result(target_vol=0.20) → BacktestResult: the standard input object for plotting and the strategy-review page (see "Plotting" below).
 - wb.segment_stats(...): metrics for arbitrary date windows.
 - wb.long_alpha_stats: volatility-scaled long-side alpha metrics.

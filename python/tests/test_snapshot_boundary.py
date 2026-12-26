@@ -96,3 +96,35 @@ def test_new_backtest_recomputes_without_changing_old_result(wb, sample_dfw):
     assert not np.array_equal(changed.daily_return["total"], wb.daily_return["total"])
     assert result.to_dict(full=True) == before
     pd.testing.assert_frame_equal(wb.dfw, sample_dfw.astype({"weight": float, "price": float}))
+
+
+@pytest.mark.filterwarnings("ignore:Setting the (shape|dtype|strides) on a NumPy array:DeprecationWarning")
+def test_snapshot_array_metadata_is_local_to_each_view(wb):
+    result = wb.to_result()
+    before = result.to_dict(full=True)
+    daily = result.curves["多空"].daily
+    assert np.shares_memory(daily, result.curves["多空"].daily)
+    daily.dtype = np.int64
+    result.dates.shape = (1, -1)
+    result.monthly.text.shape = (-1,)
+    result.curves_voladj["多空"].cum.strides = (0,)
+    result.rolling.sharpe.shape = (1, -1)
+    holds = result.pairs_dist.holds
+    direction = next(iter(holds))
+    holds[direction].shape = (1, -1)
+    assert holds[direction].ndim == 1
+    assert holds.copy()[direction].ndim == 1
+    assert result.to_dict(full=True) == before
+
+
+@pytest.mark.filterwarnings("ignore:Setting the shape on a NumPy array:DeprecationWarning")
+def test_arrays_in_nested_stats_sequences_keep_their_wire_type(sample_dfw):
+    class ExtendedBacktest(WeightBacktest):
+        @property
+        def stats(self):
+            return {**super().stats, "custom": [np.array([1, 2])]}
+
+    result = ExtendedBacktest(sample_dfw).to_result()
+    result.stats["custom"][0].shape = (1, 2)
+    assert result.stats["custom"][0].shape == (2,)
+    assert json.loads(result.to_json(full=False))["payload"]["stats"]["custom"] == [[1, 2]]

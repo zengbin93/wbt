@@ -1,7 +1,7 @@
 //! pairs 聚合去重 + 每年最赚/最亏关键交易。
 //!
 //! 业务口径（见飞书设计文档 §九 / §十一）：
-//! - **聚合键**：`(symbol, 开仓时间, 平仓时间)`。引擎按 LIFO 撮合，一次平仓可能命中多个
+//! - **聚合键**：`(symbol, 开仓时间, 平仓时间, 方向)`。引擎按 LIFO 撮合，一次平仓可能命中多个
 //!   lot，从而产出多条共享同一 `(open_dt, close_dt)` 的部分成交记录；按此键聚合即去重。
 //! - **count**：被合并的原始开平记录数量。
 //! - **盈亏比例**：按成交量（`counts`）加权平均的 `profit_bp`，单位 BP（与 `pairs` 的
@@ -10,7 +10,7 @@
 //! - **分年依据**：按**平仓时间**的年份。
 
 use crate::core::errors::WbtError;
-use crate::core::native_engine::{PairsSoA, dt_to_date_key_fast};
+use crate::core::native_engine::{PairsSoA, dt_to_date_key_fast, dt_to_days_since_epoch};
 use polars::prelude::*;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
@@ -31,7 +31,7 @@ pub struct AggRow {
     pub count: i64,
 }
 
-/// 按 `(sym_id, open_dt, close_dt)` 聚合 `PairsSoA`，结果按该键升序稳定排列。
+/// 按 `(sym_id, open_dt, close_dt, dir)` 聚合 `PairsSoA`，结果按该键升序稳定排列。
 pub fn aggregate_pairs(pairs: &PairsSoA) -> Vec<AggRow> {
     // 累加器：(profit*vol 之和, vol 之和, 记录数, hold_bars, dir, open_px, close_px)
     struct Acc {
@@ -44,10 +44,15 @@ pub fn aggregate_pairs(pairs: &PairsSoA) -> Vec<AggRow> {
         close_price: f64,
     }
 
-    let mut groups: BTreeMap<(u32, i64, i64), Acc> = BTreeMap::new();
+    let mut groups: BTreeMap<(u32, i64, i64, &'static str), Acc> = BTreeMap::new();
 
     for i in 0..pairs.sym_ids.len() {
-        let key = (pairs.sym_ids[i], pairs.open_dts[i], pairs.close_dts[i]);
+        let key = (
+            pairs.sym_ids[i],
+            pairs.open_dts[i],
+            pairs.close_dts[i],
+            pairs.dirs[i],
+        );
         let w = pairs.counts[i] as f64;
         let entry = groups.entry(key).or_insert_with(|| Acc {
             sum_pw: 0.0,
@@ -69,7 +74,7 @@ pub fn aggregate_pairs(pairs: &PairsSoA) -> Vec<AggRow> {
 
     groups
         .into_iter()
-        .map(|((sym_id, open_dt, close_dt), a)| {
+        .map(|((sym_id, open_dt, close_dt, _), a)| {
             let profit_bp = if a.sum_w != 0.0 {
                 // 与引擎 profit_bp 一致，保留两位小数
                 (a.sum_pw / a.sum_w * 100.0).round() / 100.0
@@ -91,44 +96,126 @@ pub fn aggregate_pairs(pairs: &PairsSoA) -> Vec<AggRow> {
         .collect()
 }
 
-/// 在聚合结果上按平仓年份分组，取每年 best/worst 各 `top` 笔。
-///
-/// 返回 `(year, kind, &AggRow)`，`kind` ∈ {"best", "worst"}；按 `(year, kind, 排名)` 顺序排列。
+/// 只保留代表笔下标和合计笔数，不缓存第二份完整交易记录。
+#[derive(Clone, Copy)]
+struct Segment {
+    index: usize,
+    count: i64,
+}
+
+#[derive(Default)]
+pub(super) struct HoldingSegments {
+    // No splits: borrow the aggregate in place, without even an identity index.
+    merged: Vec<Segment>,
+}
+
+impl HoldingSegments {
+    fn len(&self, agg: &[AggRow]) -> usize {
+        if self.merged.is_empty() {
+            agg.len()
+        } else {
+            self.merged.len()
+        }
+    }
+
+    fn segment(&self, agg: &[AggRow], i: usize) -> Segment {
+        if self.merged.is_empty() {
+            Segment {
+                index: i,
+                count: agg[i].count,
+            }
+        } else {
+            self.merged[i]
+        }
+    }
+
+    fn materialize(&self, agg: &[AggRow], i: usize) -> AggRow {
+        let segment = self.segment(agg, i);
+        AggRow {
+            count: segment.count,
+            ..agg[segment.index].clone()
+        }
+    }
+}
+
+// Insert into a sorted top-k list, returning the excluded candidate, if any.
+fn insert_ranked(
+    list: &mut Vec<usize>,
+    i: usize,
+    top: usize,
+    cmp: impl Fn(usize, usize) -> std::cmp::Ordering,
+) -> Option<usize> {
+    let excluded = if list.len() == top {
+        if !cmp(i, list[top - 1]).is_lt() {
+            return Some(i);
+        }
+        list.pop()
+    } else {
+        None
+    };
+    let pos = list.partition_point(|&j| cmp(j, i).is_lt());
+    list.insert(pos, i);
+    excluded
+}
+
+/// 按平仓年份分组，取每年 best/worst 各 `top` 笔，返回 (年份、类别、持仓段下标)。
 fn select_key_trades(
     agg: &[AggRow],
+    segments: &HoldingSegments,
     top: usize,
     time_unit: TimeUnit,
 ) -> Vec<(i32, &'static str, usize)> {
-    // year -> agg 行下标列表
-    let mut by_year: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
-    for (idx, row) in agg.iter().enumerate() {
-        let year = dt_to_date_key_fast(row.close_dt, time_unit) / 10000;
-        by_year.entry(year).or_default().push(idx);
+    if top == 0 {
+        return Vec::new();
     }
-
-    let mut out: Vec<(i32, &'static str, usize)> = Vec::new();
-    for (year, mut idxs) in by_year {
-        // best：profit 降序；tiebreak open_dt 升序保证稳定
-        idxs.sort_by(|&a, &b| {
-            agg[b]
-                .profit_bp
-                .total_cmp(&agg[a].profit_bp)
-                .then(agg[a].open_dt.cmp(&agg[b].open_dt))
-        });
-        let mut best: Vec<usize> = Vec::new();
-        for &i in idxs.iter().take(top) {
-            best.push(i);
-            out.push((year, "best", i));
+    let row = |i| &agg[segments.segment(agg, i).index];
+    // Ties use the public merged order, not the original aggregate order.
+    let rank = |a, b, best: bool| {
+        let (a, b) = (row(a), row(b));
+        let profit = a.profit_bp.total_cmp(&b.profit_bp);
+        (if best { profit.reverse() } else { profit })
+            .then(a.open_dt.cmp(&b.open_dt))
+            .then_with(|| (a.sym_id, a.dir).cmp(&(b.sym_id, b.dir)))
+    };
+    let bounded = top <= 16;
+    let mut by_year: BTreeMap<i32, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    // Intraday trades often close on the same day. Reuse its calendar year.
+    let mut last_day = None;
+    let mut year = 0;
+    for i in 0..segments.len(agg) {
+        let close = row(i).close_dt;
+        let day = dt_to_days_since_epoch(close, time_unit);
+        if last_day != Some(day) {
+            year = dt_to_date_key_fast(close, time_unit) / 10000;
+            last_day = Some(day);
         }
-        // worst：profit 升序；剔除已入 best 的交易，避免同一笔同时是最赚和最亏
-        idxs.sort_by(|&a, &b| {
-            agg[a]
-                .profit_bp
-                .total_cmp(&agg[b].profit_bp)
-                .then(agg[a].open_dt.cmp(&agg[b].open_dt))
-        });
-        for &i in idxs.iter().filter(|i| !best.contains(i)).take(top) {
-            out.push((year, "worst", i));
+        let (best, worst) = by_year.entry(year).or_default();
+        if !bounded {
+            best.push(i);
+        } else if let Some(j) = insert_ranked(best, i, top, |a, b| rank(a, b, true)) {
+            // Only entries excluded from best are eligible for worst, including
+            // those displaced by a later trade with a higher profit.
+            insert_ranked(worst, j, top, |a, b| rank(a, b, false));
+        }
+    }
+    let mut out = Vec::new();
+    for (year, (best, worst)) in by_year {
+        if bounded {
+            out.extend(best.into_iter().map(|i| (year, "best", i)));
+            out.extend(worst.into_iter().map(|i| (year, "worst", i)));
+            continue;
+        }
+        // For large top, split the year buffer twice rather than maintaining
+        // two long sorted lists on every insertion.
+        let mut candidates = best;
+        for kind in ["best", "worst"] {
+            let cmp = |&a: &usize, &b: &usize| rank(a, b, kind == "best");
+            let k = top.min(candidates.len());
+            if k < candidates.len() {
+                candidates.select_nth_unstable_by(k, cmp);
+            }
+            candidates[..k].sort_unstable_by(cmp);
+            out.extend(candidates.drain(..k).map(|i| (year, kind, i)));
         }
     }
     out
@@ -206,13 +293,22 @@ pub fn key_trades_to_df(
 ) -> Result<DataFrame, WbtError> {
     // 选榜前先把 LIFO 拆分的同一段持仓还原为真实持仓段（按 open_dt 或 close_dt 任一相同
     // 传递合并），避免同段被重复枚举、重复上榜。aggregated_pairs 仍用未合并的 agg，语义不变。
-    let merged = merge_holding_segments(agg);
-    let selected = select_key_trades(&merged, top, pairs.time_unit);
+    let segments = index_holding_segments(agg);
+    segments_to_df(pairs, agg, &segments, top)
+}
+
+pub(super) fn segments_to_df(
+    pairs: &PairsSoA,
+    agg: &[AggRow],
+    segments: &HoldingSegments,
+    top: usize,
+) -> Result<DataFrame, WbtError> {
+    let selected = select_key_trades(agg, segments, top, pairs.time_unit);
     agg_rows_to_columns(
         pairs,
         selected
             .into_iter()
-            .map(|(y, kind, i)| (Some((y, kind)), merged[i].clone())),
+            .map(|(y, kind, i)| (Some((y, kind)), segments.materialize(agg, i))),
     )
 }
 
@@ -257,11 +353,25 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 /// 不变量：输出中同 `(sym_id, dir)` 的 `open_dt`、`close_dt` 各自唯一——任意两条同
 /// `open_dt`（或同 `close_dt`）必被并入同一分量，不会落到两个代表笔上。
 pub fn merge_holding_segments(agg: &[AggRow]) -> Vec<AggRow> {
-    let n = agg.len();
-    if n == 0 {
-        return Vec::new();
-    }
+    let segments = index_holding_segments(agg);
+    let mut out: Vec<_> = (0..segments.len(agg))
+        .map(|i| segments.materialize(agg, i))
+        .collect();
+    out.sort_unstable_by_key(|r| (r.sym_id, r.dir, r.open_dt, r.close_dt));
+    out
+}
 
+pub(super) fn index_holding_segments(agg: &[AggRow]) -> HoldingSegments {
+    // Strictly increasing endpoints per symbol prove there are no shared
+    // opens or closes. This includes frequent flat/reversal trades.
+    if agg.windows(2).all(|pair| {
+        let (a, b) = (&pair[0], &pair[1]);
+        a.sym_id < b.sym_id
+            || (a.sym_id == b.sym_id && a.open_dt < b.open_dt && a.close_dt < b.close_dt)
+    }) {
+        return HoldingSegments::default();
+    }
+    let n = agg.len();
     let mut parent: Vec<usize> = (0..n).collect();
     // 用 (sym_id, dir, dt) 作映射键，天然隔离不同 (sym, dir) 组。
     let mut open_seen: HashMap<(u32, &'static str, i64), usize> = HashMap::with_capacity(n);
@@ -281,44 +391,34 @@ pub fn merge_holding_segments(agg: &[AggRow]) -> Vec<AggRow> {
         }
     }
 
-    // 按连通分量根聚合：选代表笔（hold_bars 最长，平局取 open_dt 更早以稳定）+ 累加 count。
-    let mut rep: HashMap<usize, usize> = HashMap::new();
-    let mut count_sum: HashMap<usize, i64> = HashMap::new();
-    for (i, r) in agg.iter().enumerate() {
-        let root = uf_find(&mut parent, i);
-        *count_sum.entry(root).or_insert(0) += r.count;
-        match rep.get(&root) {
-            None => {
-                rep.insert(root, i);
-            }
-            Some(&cur) => {
-                let better = r.hold_bars > agg[cur].hold_bars
-                    || (r.hold_bars == agg[cur].hold_bars && r.open_dt < agg[cur].open_dt);
-                if better {
-                    rep.insert(root, i);
-                }
-            }
-        }
+    drop((open_seen, close_seen));
+    // Non-monotone closes (nested trades) need not imply any merges either.
+    if parent.iter().enumerate().all(|(i, &root)| root == i) {
+        return HoldingSegments::default();
     }
 
-    let mut out: Vec<AggRow> = rep
-        .iter()
-        .map(|(&root, &idx)| {
-            let mut row = agg[idx].clone();
-            row.count = count_sum[&root];
-            row
-        })
-        .collect();
-
-    // 稳定输出顺序，便于下游与测试。
-    out.sort_by(|a, b| {
-        a.sym_id
-            .cmp(&b.sym_id)
-            .then_with(|| a.dir.cmp(b.dir))
-            .then_with(|| a.open_dt.cmp(&b.open_dt))
-            .then_with(|| a.close_dt.cmp(&b.close_dt))
-    });
-    out
+    // 按连通分量根聚合：持仓最长、开仓最早，仍相同则保留第一笔。
+    let mut merged = vec![
+        Segment {
+            index: usize::MAX,
+            count: 0
+        };
+        n
+    ];
+    for (i, r) in agg.iter().enumerate() {
+        let segment = &mut merged[uf_find(&mut parent, i)];
+        segment.count += r.count;
+        if segment.index == usize::MAX
+            || r.hold_bars > agg[segment.index].hold_bars
+            || (r.hold_bars == agg[segment.index].hold_bars
+                && r.open_dt < agg[segment.index].open_dt)
+        {
+            segment.index = i;
+        }
+    }
+    merged.retain(|s| s.index != usize::MAX);
+    merged.shrink_to_fit();
+    HoldingSegments { merged }
 }
 
 #[cfg(test)]
@@ -402,7 +502,7 @@ mod tests {
             vec!["A".into(), "B".into(), "C".into()],
         );
         let agg = aggregate_pairs(&pairs);
-        let sel = select_key_trades(&agg, 2, TimeUnit::Milliseconds);
+        let sel = select_key_trades(&agg, &HoldingSegments::default(), 2, TimeUnit::Milliseconds);
         let best: Vec<f64> = sel
             .iter()
             .filter(|(_, k, _)| *k == "best")
@@ -429,7 +529,7 @@ mod tests {
             vec!["A".into(), "B".into()],
         );
         let agg = aggregate_pairs(&pairs);
-        let sel = select_key_trades(&agg, 3, TimeUnit::Milliseconds);
+        let sel = select_key_trades(&agg, &HoldingSegments::default(), 3, TimeUnit::Milliseconds);
         // 2 笔均入 best；worst 剔除 best 后为空 → 不重复、不补空、不 panic
         assert_eq!(sel.iter().filter(|(_, k, _)| *k == "best").count(), 2);
         assert_eq!(sel.iter().filter(|(_, k, _)| *k == "worst").count(), 0);
@@ -445,7 +545,7 @@ mod tests {
             vec!["A".into(), "B".into()],
         );
         let agg = aggregate_pairs(&pairs);
-        let sel = select_key_trades(&agg, 5, TimeUnit::Milliseconds);
+        let sel = select_key_trades(&agg, &HoldingSegments::default(), 5, TimeUnit::Milliseconds);
         let years: std::collections::BTreeSet<i32> = sel.iter().map(|(y, _, _)| *y).collect();
         assert_eq!(years, [2024, 2025].into_iter().collect(), "按平仓年份分组");
     }
@@ -479,6 +579,107 @@ mod tests {
                 },
             )
             .collect()
+    }
+
+    #[test]
+    fn independent_trades_reuse_the_aggregate_across_queries() {
+        use crate::core::{WeightBacktest, WeightType};
+
+        let n = 10_000;
+        let frame = df! {
+            "dt" => (1_704_067_200i64..).take(n).collect::<Vec<_>>(),
+            "symbol" => vec!["A"; n],
+            "weight" => [1.0, 0.0].repeat(n / 2),
+            "price" => [100.0, 101.0].repeat(n / 2),
+        }
+        .unwrap();
+        let mut wb = WeightBacktest::new(frame, 2, Some(0.0)).unwrap();
+        wb.backtest(Some(1), WeightType::TS, 252).unwrap();
+        for top in [3, 1, 0, 3] {
+            let df = wb.key_trades_df(top).unwrap().unwrap();
+            assert_eq!(df.height(), 2 * top);
+            assert_eq!(wb.agg_pairs_cache.as_ref().unwrap().len(), n / 2);
+            assert_eq!(wb.holding_segments.as_ref().unwrap().merged.capacity(), 0);
+        }
+        wb.backtest(Some(1), WeightType::CS, 252).unwrap();
+        assert!(wb.holding_segments.is_none());
+        assert_eq!(wb.key_trades_df(1).unwrap().unwrap().height(), 2);
+        assert_eq!(wb.holding_segments.as_ref().unwrap().merged.capacity(), 0);
+    }
+
+    #[test]
+    fn displaced_best_trades_remain_eligible_for_worst() {
+        // Nested closes require the general merge check, but none actually
+        // overlap at an endpoint. Every new best displaces an earlier trade.
+        let agg: Vec<_> = (0..50)
+            .map(|i| AggRow {
+                sym_id: 0,
+                dir: "多头",
+                open_dt: DT_2024 + i,
+                close_dt: DT_2024B - i,
+                open_price: 100.0,
+                close_price: 101.0,
+                hold_bars: 100 - 2 * i,
+                profit_bp: i as f64,
+                count: 1,
+            })
+            .collect();
+        let segments = index_holding_segments(&agg);
+        assert_eq!(segments.merged.capacity(), 0);
+        for top in [1, 3, 16, 17] {
+            let selected = select_key_trades(&agg, &segments, top, TimeUnit::Milliseconds);
+            let expected: Vec<_> = (0..top)
+                .map(|i| (2024, "best", 49 - i))
+                .chain((0..top).map(|i| (2024, "worst", i)))
+                .collect();
+            assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn segment_ties_follow_merged_order_with_and_without_splits() {
+        // Opposite directions have the same open but their close order is the
+        // reverse of direction order. Neither direction should mask the other.
+        let mut agg = make_agg(&[
+            (0, "空头", DT_2024, DT_2024B, 1, 10.0, 1),
+            (0, "多头", DT_2024, DT_2024B + 1, 2, 10.0, 2),
+            (1, "多头", DT_2024, DT_2024B, 1, 10.0, 3),
+        ]);
+        for split in [false, true] {
+            if split {
+                agg.insert(
+                    1,
+                    AggRow {
+                        close_dt: DT_2024B,
+                        hold_bars: 1,
+                        ..agg[1].clone()
+                    },
+                );
+            }
+            let segments = index_holding_segments(&agg);
+            assert_eq!(segments.merged.is_empty(), !split);
+            let expected = merge_holding_segments(&agg);
+            assert_eq!(expected.len(), 3);
+            assert_eq!(expected[0].dir, "多头");
+            assert_eq!(expected[0].count, if split { 4 } else { 2 });
+            assert_eq!(expected[0].close_dt, DT_2024B + 1);
+            for top in [0, 1, 2, usize::MAX, 1] {
+                let selected = select_key_trades(&agg, &segments, top, TimeUnit::Milliseconds);
+                let actual: Vec<_> = selected
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, (year, kind, i))| {
+                        assert_eq!(year, 2024);
+                        assert_eq!(kind, if rank < top { "best" } else { "worst" });
+                        segments.materialize(&agg, i)
+                    })
+                    .collect();
+                assert_eq!(
+                    actual,
+                    expected[..top.saturating_mul(2).min(expected.len())]
+                );
+            }
+        }
     }
 
     /// 同 open、分批平仓（同 open 不同 close）应合并为一段：代表取持仓最长笔，count 求和。

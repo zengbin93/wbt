@@ -20,7 +20,7 @@ pub const FORMAT_VERSION: u64 = 2;
 ///
 /// `format` 不匹配或 `format_version` 未知均返回 [`WbtError::InvalidInput`]。
 pub fn decode_wire(bytes: &[u8]) -> Result<Value, WbtError> {
-    let envelope: Value = rmp_serde::from_slice(bytes)
+    let mut envelope: Value = rmp_serde::from_slice(bytes)
         .map_err(|e| WbtError::InvalidInput(format!("failed to decode msgpack: {e}")))?;
 
     let format = envelope.get("format").and_then(Value::as_str);
@@ -42,7 +42,7 @@ pub fn decode_wire(bytes: &[u8]) -> Result<Value, WbtError> {
             if version == Some(FORMAT_VERSION) {
                 validate_payload(&envelope["payload"], &envelope["full"])?;
             }
-            Ok(envelope["payload"].clone())
+            Ok(envelope["payload"].take())
         }
         _ => Err(WbtError::InvalidInput(
             "invalid msgpack envelope: missing or malformed payload".into(),

@@ -15,7 +15,7 @@ from __future__ import annotations
 import datetime as _dt
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import cached_property
 from types import MappingProxyType
@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
+from wbt._df_convert import arrow_bytes_to_pd_df
 from wbt.top_drawdowns import top_drawdowns
 
 if TYPE_CHECKING:
@@ -37,18 +38,68 @@ logger = logging.getLogger(__name__)
 _CURVE_KEYS = ("多空", "多头", "空头", "基准", "超额")
 
 
+@dataclass(frozen=True, slots=True)
+class _FrozenArray:
+    # WRITEABLE=False protects the data, not ndarray.shape, dtype or strides.
+    # Never expose a shared ndarray (even via .base) to a snapshot reader.
+    data: bytes
+    shape: tuple[int, ...]
+    dtype: np.dtype
+
+
+class _ArrayTuple(tuple):
+    """Only sequences containing arrays need fresh views, not ordinary cached tuples."""
+
+
+def _snapshot_view(value: Any) -> Any:
+    if isinstance(value, _FrozenArray):
+        return np.ndarray(value.shape, dtype=value.dtype, buffer=value.data)
+    if isinstance(value, _ArrayTuple):
+        return tuple(map(_snapshot_view, value))
+    return value
+
+
+class _ArrayFields:
+    """Read frozen array fields as fresh, zero-copy NumPy views."""
+
+    def __getattribute__(self, name: str) -> Any:
+        return _snapshot_view(object.__getattribute__(self, name))
+
+
+class _ArrayMapping(Mapping):
+    """Apply the same isolation to individual lookups, e.g. pairs_dist.holds[side]."""
+
+    def __init__(self, data: Mapping) -> None:
+        self._data = data
+
+    def __getitem__(self, key: Any) -> Any:
+        return _snapshot_view(self._data[key])
+
+    def __iter__(self) -> Iterator:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def copy(self) -> dict:
+        return dict(self)
+
+
 def _freeze(value: Any) -> Any:
     """Detach and freeze nested snapshot values; wire exports remain ordinary JSON values."""
     if isinstance(value, np.ndarray):
-        # Immutable bytes prevent callers from re-enabling writes on numeric arrays.
-        if not value.dtype.hasobject:
-            return np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
-        # Text arrays can use a fixed-width Unicode dtype and the same immutable buffer.
-        return _freeze(value.astype(str))
+        # Object arrays contain pointers; freeze text as fixed-width Unicode instead.
+        if value.dtype.hasobject:
+            value = value.astype(str)
+        return _FrozenArray(value.tobytes(), value.shape, value.dtype)
     if isinstance(value, Mapping):
-        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+        data = {key: _freeze(item) for key, item in value.items()}
+        if any(isinstance(v, (_FrozenArray, _ArrayTuple)) for v in data.values()):
+            return MappingProxyType(_ArrayMapping(data))
+        return MappingProxyType(data)
     if isinstance(value, (list, tuple)):
-        return tuple(_freeze(item) for item in value)
+        items = tuple(map(_freeze, value))
+        return _ArrayTuple(items) if any(isinstance(v, (_FrozenArray, _ArrayTuple)) for v in items) else items
     if is_dataclass(value) and not isinstance(value, type):
         return replace(value, **{field.name: _freeze(getattr(value, field.name)) for field in fields(value)})
     return value
@@ -67,7 +118,7 @@ class _snapshot_cached_property(cached_property):  # noqa: N801
 
 
 @dataclass(frozen=True)
-class Curve:
+class Curve(_ArrayFields):
     """一条收益曲线（原始口径）。三序列与 BacktestResult.dates 等长、一一对应。"""
 
     daily: np.ndarray
@@ -76,7 +127,7 @@ class Curve:
 
 
 @dataclass(frozen=True)
-class ReturnDist:
+class ReturnDist(_ArrayFields):
     """日收益分布（单位：百分比）。"""
 
     values_pct: np.ndarray
@@ -85,7 +136,7 @@ class ReturnDist:
 
 
 @dataclass(frozen=True)
-class MonthlyHeatmap:
+class MonthlyHeatmap(_ArrayFields):
     """月度收益热力图（year × month）。"""
 
     years: list[int]
@@ -97,7 +148,7 @@ class MonthlyHeatmap:
 
 
 @dataclass(frozen=True)
-class SymbolReturns:
+class SymbolReturns(_ArrayFields):
     """品种累计收益（已按收益升序）。"""
 
     symbols: list[str]
@@ -134,7 +185,7 @@ class KeyTrades:
 
 
 @dataclass(frozen=True)
-class YearlyReturns:
+class YearlyReturns(_ArrayFields):
     """逐年绝对收益与超额收益（原始小数），三者按年份升序一一对应。"""
 
     years: list[int]
@@ -143,7 +194,7 @@ class YearlyReturns:
 
 
 @dataclass(frozen=True)
-class RollingMetrics:
+class RollingMetrics(_ArrayFields):
     """滚动窗口指标时间序列；以窗口结束日 ``edt`` 为 x 轴，各序列与之等长。"""
 
     window: int
@@ -159,13 +210,6 @@ def _build_curve(daily: np.ndarray) -> Curve:
     return Curve(daily=daily, cum=cum, drawdown=drawdown)
 
 
-def _aligned(df: pd.DataFrame, date_col: str, val_col: str, index: pd.DatetimeIndex) -> np.ndarray:
-    """把 df[val_col] 对齐到统一时间轴 index（缺失补 0），返回 float 数组。"""
-    ser = pd.Series(df[val_col].to_numpy(), index=pd.to_datetime(df[date_col]))
-    ser = ser[~ser.index.duplicated(keep="first")]
-    return ser.reindex(index).fillna(0.0).to_numpy(dtype=float)
-
-
 def _json_safe(obj: Any) -> Any:
     """递归转 JSON 安全类型：ndarray→list、np 标量→python、日期/时间→ISO 字符串。
 
@@ -178,7 +222,9 @@ def _json_safe(obj: Any) -> Any:
     if type(obj) is str or type(obj) is int:
         return obj
     if isinstance(obj, np.ndarray):
-        return [_json_safe(x) for x in obj.tolist()]
+        if obj.dtype.kind in "iubU" or (obj.dtype.kind == "f" and obj.dtype.itemsize <= 8 and np.isfinite(obj).all()):
+            return obj.tolist()
+        return _json_safe(obj.tolist())
     if isinstance(obj, np.generic):
         val = obj.item()
         if isinstance(val, float) and not math.isfinite(val):
@@ -211,7 +257,7 @@ def _json_safe(obj: Any) -> Any:
     return str(obj)
 
 
-class BacktestResult:
+class BacktestResult(_ArrayFields):
     """绘图与审核页面的统一输入。轻量字段构造期算好，重字段按需。"""
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -270,29 +316,15 @@ class BacktestResult:
         if not math.isfinite(target_vol) or target_vol <= 0:
             raise ValueError(f"target_vol must be positive and finite, got {target_vol}")
 
-        dr = wb.daily_return.copy()
+        # All five legs share the engine's sorted portfolio calendar. Avoid
+        # constructing three symbol × date matrices just to reduce each row.
+        alpha = arrow_bytes_to_pd_df(wb._inner._result_curves())
+        dr = alpha[["date", "策略"]].rename(columns={"策略": "total"})
         dr["date"] = pd.to_datetime(dr["date"])
-        dr = dr.sort_values("date").reset_index(drop=True)
         index = pd.DatetimeIndex(dr["date"])
         dates = index.to_numpy()
-
-        # 各源各解码一次后复用：dailys（多头/空头/品种收益）与 alpha（基准/超额曲线 + 拆分 stats）
-        alpha = wb.alpha
-        dailys = wb.dailys
-
-        def _side_total(col: str) -> np.ndarray:
-            """从单次解码的 dailys 复算某侧 total（口径同 _pivot_daily_return）。"""
-            piv = pd.pivot_table(dailys, index="date", columns="symbol", values=col)
-            tot = piv.mean(axis=1) if wb.weight_type == "ts" else piv.sum(axis=1)
-            ser = pd.Series(tot.to_numpy(), index=pd.to_datetime(tot.index))
-            return ser.reindex(index).fillna(0.0).to_numpy(dtype=float)
-
         curves = {
-            "多空": _build_curve(dr["total"].fillna(0.0).to_numpy(dtype=float)),
-            "多头": _build_curve(_side_total("long_return")),
-            "空头": _build_curve(_side_total("short_return")),
-            "基准": _build_curve(_aligned(alpha, "date", "基准", index)),
-            "超额": _build_curve(_aligned(alpha, "date", "超额", index)),
+            key: _build_curve(alpha["策略" if key == "多空" else key].to_numpy(dtype=float)) for key in _CURVE_KEYS
         }
 
         # year_starts：每年最早日期
@@ -308,7 +340,7 @@ class BacktestResult:
         )
 
         monthly = cls._build_monthly(dr)
-        symbol_returns = cls._build_symbol_returns(dailys)
+        symbol_returns = cls._build_symbol_returns(wb._symbol_totals)
         pairs_dist = cls._build_pairs_dist(wb)
 
         stats = wb.stats
@@ -365,15 +397,13 @@ class BacktestResult:
         )
 
     @staticmethod
-    def _build_symbol_returns(dailys: pd.DataFrame) -> SymbolReturns:
-        if dailys.empty or "symbol" not in dailys.columns or "return" not in dailys.columns:
-            return SymbolReturns(symbols=[], values=np.array([], dtype=float))
-        sr = dailys.groupby("symbol")["return"].sum().sort_values(ascending=True)
+    def _build_symbol_returns(totals: pd.Series) -> SymbolReturns:
+        sr = totals.sort_values(ascending=True)
         return SymbolReturns(symbols=[str(s) for s in sr.index.tolist()], values=sr.to_numpy(dtype=float))
 
     @staticmethod
     def _build_pairs_dist(wb: WeightBacktest) -> PairsDist:
-        agg = wb.aggregated_pairs
+        agg = arrow_bytes_to_pd_df(wb._inner._pair_distribution())
         pnl_pct: dict[str, np.ndarray] = {}
         holds: dict[str, np.ndarray] = {}
         if agg.empty or "交易方向" not in agg.columns:
@@ -388,7 +418,7 @@ class BacktestResult:
     # -------------------------------------------------------- cached (按需)
     @_snapshot_cached_property
     def curves_voladj(self) -> dict[str, Curve]:
-        """波动率归一后的同名曲线；scale = target_vol / (daily.std · √yearly_days)。
+        """波动率归一后的同名曲线；总体标准差（ddof=0），与策略判定一致。任一腿年化波动率小于 1e-12 时对应超额置零。
 
         「多头超额」定义为 ``norm(多头) − norm(基准)``，「空头超额」定义为
         ``norm(空头) + norm(基准)``。二者均由各自归一后的曲线派生，年化波动率
@@ -396,23 +426,34 @@ class BacktestResult:
         """
         out: dict[str, Curve] = {}
         sqrt_yd = float(np.sqrt(self.yearly_days))
+        valid = set()
         for key, c in self.curves.items():
             if key == "超额":
                 continue  # 由 norm(多头) − norm(基准) 派生，循环结束后单独构造
-            std = float(np.std(c.daily, ddof=1)) if c.daily.size > 1 else 0.0
+            std = float(np.std(c.daily, ddof=0)) if c.daily.size > 1 else 0.0
             annual_vol = std * sqrt_yd
-            scale = (self._target_vol / annual_vol) if annual_vol > 0 else 1.0
+            if annual_vol >= 1e-12 and math.isfinite(annual_vol):
+                valid.add(key)
+                scale = self._target_vol / annual_vol
+            else:
+                scale = 0.0
             out[key] = _build_curve(c.daily * scale)
         if "多头" in out and "基准" in out:
-            out["多头超额"] = _build_curve(out["多头"].daily - out["基准"].daily)
+            out["多头超额"] = _build_curve(
+                out["多头"].daily - out["基准"].daily if {"多头", "基准"} <= valid else np.zeros_like(out["基准"].daily)
+            )
         if "空头" in out and "基准" in out:
-            out["空头超额"] = _build_curve(out["空头"].daily + out["基准"].daily)
+            out["空头超额"] = _build_curve(
+                out["空头"].daily + out["基准"].daily if {"空头", "基准"} <= valid else np.zeros_like(out["基准"].daily)
+            )
         return out
 
     @_snapshot_cached_property
     def drawdowns(self) -> list[dict]:
         """top_drawdowns 明细（基于多空日收益序列）。"""
         total = self.curves["多空"].daily
+        if not total.size:
+            return []
         series = pd.Series(total, index=pd.DatetimeIndex(self.dates))
         df = top_drawdowns(series, top=10)
         # top_drawdowns 的日期列是 datetime.date、数值列是 numpy 标量；统一转 JSON 安全类型，
@@ -445,12 +486,43 @@ class BacktestResult:
     @_snapshot_cached_property
     def verdict(self) -> dict:
         """history 模式判定（逐年）。yearly_returns 复用其 yearly_metrics。"""
-        return self._wb.is_good_strategy(mode="history")
+        if not self.dates.size:
+            return {
+                "mode": "history",
+                "alpha_degenerate": True,
+                "is_good": False,
+                "reason": "no daily returns",
+                "yearly_metrics": [],
+                "complete_year_count": 0,
+                "cond_yearly_passed": False,
+                "cond_history_dd_passed": False,
+                "cond_history_sharpe_passed": False,
+                "history_alpha_max_drawdown": None,
+                "history_alpha_sharpe": None,
+            }
+        return self._wb.is_good_strategy(mode="history", target_vol=self._target_vol)
 
     @_snapshot_cached_property
     def verdict_recent(self) -> dict:
         """recent 模式判定（尾部 recent_days 天）。"""
-        return self._wb.is_good_strategy(mode="recent")
+        if not self.dates.size:
+            return {
+                "mode": "recent",
+                "alpha_degenerate": True,
+                "is_good": False,
+                "reason": "no daily returns",
+                "recent_start_date": None,
+                "recent_end_date": None,
+                "recent_actual_days": 0,
+                "recent_abs_return": 0.0,
+                "recent_alpha_return": None,
+                "recent_alpha_max_drawdown": None,
+                "history_window_empty": True,
+                "history_alpha_max_drawdown_excl_recent": None,
+                "cond_recent_return_passed": False,
+                "cond_recent_dd_passed": False,
+            }
+        return self._wb.is_good_strategy(mode="recent", target_vol=self._target_vol)
 
     @_snapshot_cached_property
     def yearly_returns(self) -> YearlyReturns:
@@ -465,15 +537,12 @@ class BacktestResult:
     @_snapshot_cached_property
     def rolling(self) -> RollingMetrics:
         """多空日收益的滚动窗口指标（夏普/年化/年化波动率），x 轴为窗口结束日。"""
-        from wbt.utils.rolling_daily_performance import rolling_daily_performance
-
         window = 252
         daily = self.curves["多空"].daily
         empty = np.array([], dtype=float)
         if daily.size == 0:
             return RollingMetrics(window=window, edt=empty, sharpe=empty, annual_return=empty, annual_vol=empty)
-        df = pd.DataFrame({"dt": self.dates, "total": daily})
-        roll = rolling_daily_performance(df, "total", window=window, min_periods=100, yearly_days=self.yearly_days)
+        roll = arrow_bytes_to_pd_df(self._wb._inner._rolling_metrics(window, 100))
         if roll.empty:
             return RollingMetrics(window=window, edt=empty, sharpe=empty, annual_return=empty, annual_vol=empty)
         return RollingMetrics(
@@ -489,7 +558,9 @@ class BacktestResult:
         """近 1 年 vs 全样本的关键指标对比（多空口径），值为 stats dict。"""
         out: dict[str, dict] = {"全样本": self.stats}
         n = len(self.dates)
-        if n > 0:
+        if 0 < n <= self.yearly_days:
+            out["近1年"] = self.stats
+        elif n > 0:
             sdt = pd.Timestamp(self.dates[max(0, n - self.yearly_days)])
             # 区间过短等异常时降级为仅全样本。segment_stats 的错误在 Rust FFI 边界统一
             # 转成 PyException（Python Exception 基类），无法收窄到更具体的类型，故这里
@@ -542,18 +613,18 @@ class BacktestResult:
                 "pnl_pct": self.pairs_dist.pnl_pct,
                 "holds": self.pairs_dist.holds,
             },
-            "stats": _json_safe(self.stats),
-            "stats_by_side": _json_safe(self.stats_by_side),
+            "stats": self.stats,
+            "stats_by_side": self.stats_by_side,
         }
         if full:
             out["curves_voladj"] = self.curves_voladj
-            out["drawdowns"] = _json_safe(self.drawdowns)
+            out["drawdowns"] = self.drawdowns
             out["key_trades"] = {
-                "best": {str(y): _json_safe(rows) for y, rows in self.key_trades.best.items()},
-                "worst": {str(y): _json_safe(rows) for y, rows in self.key_trades.worst.items()},
+                "best": {str(y): rows for y, rows in self.key_trades.best.items()},
+                "worst": {str(y): rows for y, rows in self.key_trades.worst.items()},
             }
-            out["verdict"] = _json_safe(self.verdict)
-            out["verdict_recent"] = _json_safe(self.verdict_recent)
+            out["verdict"] = self.verdict
+            out["verdict_recent"] = self.verdict_recent
             out["yearly_returns"] = {
                 "years": self.yearly_returns.years,
                 "abs_returns": self.yearly_returns.abs_returns,
@@ -566,7 +637,7 @@ class BacktestResult:
                 "annual_return": self.rolling.annual_return,
                 "annual_vol": self.rolling.annual_vol,
             }
-            out["segment_comparison"] = _json_safe(self.segment_comparison)
+            out["segment_comparison"] = self.segment_comparison
         return _json_safe(out)
 
     # --------------------------------------------------------------- msgpack

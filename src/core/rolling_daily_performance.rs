@@ -24,27 +24,40 @@ pub fn rolling_daily_performance(
         ));
     }
 
-    let mut indexed: Vec<(NaiveDate, f64)> = dates
-        .into_iter()
-        .zip(returns)
-        .map(|(d, r)| (d, if r.is_nan() { 0.0 } else { r }))
-        .collect();
-    indexed.sort_by_key(|(d, _)| *d);
-
-    let dates: Vec<NaiveDate> = indexed.iter().map(|(d, _)| *d).collect();
-    let returns: Vec<f64> = indexed.iter().map(|(_, r)| *r).collect();
-
+    polars_ensure!(window >= 0 && yearly_days != Some(0), ComputeError: "window must be non-negative and yearly_days positive");
+    polars_ensure!(!returns.iter().any(|r| r.is_infinite()), ComputeError: "returns must not contain infinity");
+    if dates.is_empty() {
+        return build_dataframe(&[], &[], &[]);
+    }
+    let mut returns = returns;
+    for value in &mut returns {
+        if value.is_nan() {
+            *value = 0.0;
+        }
+    }
+    let (dates, returns) = if dates.is_sorted() {
+        (dates, returns)
+    } else {
+        let mut indexed: Vec<_> = dates.into_iter().zip(returns).collect();
+        indexed.sort_by_key(|&(date, _)| date);
+        indexed.into_iter().unzip()
+    };
     let yd = yearly_days.unwrap_or_else(|| cal_yearly_days(&dates) as usize);
     let n = dates.len();
 
     let mut sdt_vec: Vec<NaiveDate> = Vec::with_capacity(n);
     let mut edt_vec: Vec<NaiveDate> = Vec::with_capacity(n);
     let mut perfs: Vec<DailyPerformance> = Vec::with_capacity(n);
+    let mut start_idx = 0;
     if min_periods < n {
         for end_idx in min_periods..n {
             let edt = dates[end_idx];
-            let sdt = edt - chrono::Duration::days(window);
-            let start_idx = dates.partition_point(|d| *d < sdt);
+            let sdt = edt
+                .checked_sub_days(chrono::Days::new(window as u64))
+                .ok_or_else(|| polars_err!(ComputeError: "window exceeds calendar range"))?;
+            while dates[start_idx] < sdt {
+                start_idx += 1;
+            }
             let slice = &returns[start_idx..=end_idx];
             let perf = daily_performance(slice, Some(yd))
                 .map_err(|e| PolarsError::ComputeError(format!("{e}").into()))?;

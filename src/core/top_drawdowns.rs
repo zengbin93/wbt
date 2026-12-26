@@ -1,10 +1,6 @@
 //! Top-N drawdown analytics.
 //!
-//! Reuses the underwater helpers from `daily_performance.rs`
-//! (`calc_underwater`, `calc_underwater_valley`, `calc_underwater_peak`,
-//! `calc_underwater_recovery`) to walk the cumulative-return curve,
-//! repeatedly pull the deepest unrecorded drawdown, and return a
-//! DataFrame with the rs-czsc-compatible schema:
+//! Select one minimum per underwater interval, then rank by depth and time.
 //!
 //!   回撤开始 / 回撤结束 / 回撤修复 / 净值回撤 / 回撤天数 / 恢复天数 / 新高间隔
 //!
@@ -12,9 +8,7 @@
 //! recovered as of the last sample). `净值回撤` is the cumulative-return
 //! delta at the valley (a non-positive f64).
 
-use crate::core::daily_performance::{
-    calc_underwater, calc_underwater_peak, calc_underwater_recovery, calc_underwater_valley,
-};
+use crate::core::daily_performance::calc_underwater;
 use crate::core::errors::WbtError;
 use anyhow::anyhow;
 use chrono::NaiveDate;
@@ -37,9 +31,14 @@ pub fn top_drawdowns(
         return Err(WbtError::Unexpected(anyhow!("returns must not be empty")));
     }
 
-    let top = top.unwrap_or(10);
-    let mut underwater = calc_underwater(returns);
-
+    let underwater = calc_underwater(returns);
+    if underwater.iter().any(|x| !x.is_finite()) || returns.iter().any(|x| !x.is_finite()) {
+        return Err(WbtError::InvalidInput(
+            "returns and cumulative returns must be finite".into(),
+        ));
+    }
+    let spans = drawdown_spans(&underwater, top.unwrap_or(10));
+    let top = spans.len();
     let mut drawdown_start_dates = Vec::with_capacity(top);
     let mut drawdown_end_dates = Vec::with_capacity(top);
     let mut drawdowns = Vec::with_capacity(top);
@@ -48,14 +47,7 @@ pub fn top_drawdowns(
     let mut recovery_days = Vec::with_capacity(top);
     let mut new_high_interval = Vec::with_capacity(top);
 
-    for _ in 0..top {
-        let valley = match calc_underwater_valley(&underwater) {
-            Some(v) => v,
-            None => break,
-        };
-        let peak = calc_underwater_peak(&underwater, valley);
-        let recovery = calc_underwater_recovery(&underwater, valley);
-
+    for (peak, valley, recovery) in spans {
         drawdown_start_dates.push(dates[peak]);
         drawdown_end_dates.push(dates[valley]);
         drawdowns.push(underwater[valley]);
@@ -67,12 +59,10 @@ pub fn top_drawdowns(
             let rec_days = (dates[rec] - dates[valley]).num_days();
             recovery_days.push(Some(rec_days));
             new_high_interval.push(Some(dd_days + rec_days));
-            underwater[peak..rec].fill(0.0);
         } else {
             recovery_dates.push(None);
             recovery_days.push(None);
             new_high_interval.push(None);
-            underwater[peak..returns.len()].fill(0.0);
         }
     }
 
@@ -89,9 +79,133 @@ pub fn top_drawdowns(
     Ok(df)
 }
 
+type Span = (usize, usize, Option<usize>);
+
+pub(super) fn drawdown_spans(underwater: &[f64], top: usize) -> Vec<Span> {
+    if top == 0 {
+        return Vec::new();
+    }
+    // Daily performance and snapshots ask for 5 and 10. Keep a sorted prefix
+    // while scanning; for larger requests use linear-time partial selection.
+    let bounded = top <= 16;
+    // Each complete negative excursion contributes exactly one valley. Equal
+    // depths must retain the first valley, both locally and across excursions.
+    let mut spans: Vec<Span> = Vec::with_capacity(if bounded { top } else { 0 });
+    let mut i = 0;
+    while i < underwater.len() {
+        if underwater[i].is_nan() || underwater[i] == 0.0 {
+            i += 1;
+            continue;
+        }
+        let peak = i.saturating_sub(1);
+        let mut valley = i;
+        let mut depth = underwater[i];
+        i += 1;
+        while i < underwater.len() && underwater[i] != 0.0 {
+            if underwater[i] < depth {
+                depth = underwater[i];
+                valley = i;
+            }
+            i += 1;
+        }
+        let span = (peak, valley, (i < underwater.len()).then_some(i));
+        i += 1; // Skip the already scanned recovery day.
+        if !bounded {
+            spans.push(span);
+            continue;
+        }
+        if spans.len() == top {
+            if depth >= underwater[spans[top - 1].1] {
+                continue;
+            }
+            spans.pop();
+        }
+        // A new record goes straight to the front. Equal records must still
+        // follow earlier valleys, so only bypass the search for a strict low.
+        let pos = if spans.first().is_some_and(|s| depth < underwater[s.1]) {
+            0
+        } else {
+            spans.partition_point(|s| underwater[s.1] <= depth)
+        };
+        spans.insert(pos, span);
+    }
+    if bounded {
+        return spans;
+    }
+    let cmp = |a: &Span, b: &Span| {
+        underwater[a.1]
+            .total_cmp(&underwater[b.1])
+            .then(a.1.cmp(&b.1))
+    };
+    if top < spans.len() {
+        spans.select_nth_unstable_by(top, cmp);
+        spans.truncate(top);
+    }
+    spans.sort_unstable_by(cmp);
+
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_drawdowns_keep_only_the_requested_candidates() {
+        let underwater = [-1.0, 0.0, -2.0, 0.0].repeat(20_000);
+        for top in [0, 1, 5, 10, 16] {
+            let spans = drawdown_spans(&underwater, top);
+            assert_eq!(spans.len(), top);
+            assert!(spans.capacity() <= top);
+            for (i, span) in spans.iter().enumerate() {
+                assert_eq!(*span, (4 * i + 1, 4 * i + 2, Some(4 * i + 3)));
+            }
+        }
+    }
+
+    #[test]
+    fn successive_record_lows_preserve_the_first_valley_of_each_tie() {
+        let mut underwater = Vec::new();
+        for i in 1..=100 {
+            let depth = -(i as f64) / 1e6;
+            underwater.extend([depth, 0.0, depth, 0.0]);
+        }
+        for top in [1, 5, 16] {
+            let spans = drawdown_spans(&underwater, top);
+            assert!(spans.capacity() <= top);
+            let valleys: Vec<_> = spans.iter().map(|s| s.1).collect();
+            let expected: Vec<_> = (0..top).map(|i| 4 * (99 - i / 2) + 2 * (i % 2)).collect();
+            assert_eq!(valleys, expected);
+        }
+    }
+
+    #[test]
+    fn drawdown_selection_matches_stable_full_sort() {
+        // Repeated minima, tied depths, an initial loss and an unrecovered tail.
+        let mut underwater = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..257 {
+            let start = underwater.len();
+            let depth = -((i * 37 % 19 + 1) as f64);
+            underwater.extend([depth / 2.0, depth, depth]);
+            let recovery = (i < 256).then_some(underwater.len());
+            if recovery.is_some() {
+                underwater.push(0.0);
+            }
+            expected.push((start.saturating_sub(1), start + 1, recovery));
+        }
+        expected.sort_by(|a, b| underwater[a.1].total_cmp(&underwater[b.1]));
+        for top in [0, 1, 5, 10, 16, 17, 100, usize::MAX] {
+            assert_eq!(
+                drawdown_spans(&underwater, top),
+                expected[..top.min(expected.len())]
+            );
+        }
+        assert_eq!(
+            drawdown_spans(&[-1.0, -1.0, 0.0, -2.0], 2),
+            [(2, 3, None), (0, 0, Some(2))]
+        );
+    }
 
     #[test]
     fn top_drawdowns_matches_rs_czsc_fixture() {

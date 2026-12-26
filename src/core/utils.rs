@@ -77,7 +77,7 @@ pub trait Quantile {
 
 impl Quantile for [f64] {
     fn quantile(&self, q: f64) -> Option<f64> {
-        if !(0.0..=1.0).contains(&q) {
+        if !(0.0..=1.0).contains(&q) || self.iter().any(|x| !x.is_finite()) {
             return None;
         }
         let n = self.len();
@@ -85,16 +85,16 @@ impl Quantile for [f64] {
             return None;
         }
         let mut sorted = self.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let pos = q * (n as f64 - 1.0);
         let lower = pos.floor() as usize;
         let upper = pos.ceil() as usize;
         let fraction = pos - lower as f64;
+        let (left, hi, _) = sorted.select_nth_unstable_by(upper, f64::total_cmp);
         if lower == upper {
-            Some(sorted[lower])
-        } else {
-            Some(sorted[lower] + fraction * (sorted[upper] - sorted[lower]))
+            return Some(*hi);
         }
+        let lo = left.iter().copied().max_by(f64::total_cmp)?;
+        Some(lo + fraction * (*hi - lo))
     }
 }
 
@@ -151,6 +151,13 @@ mod tests {
     }
 
     // --- Quantile ---
+    #[test]
+    fn quantile_rejects_nonfinite_and_interpolates_after_selection() {
+        assert_eq!([1., f64::NAN, 3.].quantile(0.5), None);
+        assert_eq!([1., f64::INFINITY].quantile(0.5), None);
+        assert_eq!([3., 8., 1., 2.].quantile(0.5), Some(2.5));
+    }
+
     #[test]
     fn quantile_empty() {
         let v: Vec<f64> = vec![];

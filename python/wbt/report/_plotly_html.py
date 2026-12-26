@@ -174,6 +174,8 @@ def _unsupported_display(trace: dict, layout: dict) -> bool:
 
 def _table_fragment(match: re.Match[str]) -> str:
     script = match["script"]
+    if '"table"' not in script and "\\u" not in script:
+        return match[0]
     call = re.search(r"Plotly\.newPlot\(", script)
     if call is None or _PREFIX.fullmatch(script[: call.start()]) is None:
         return match[0]
@@ -184,9 +186,8 @@ def _table_fragment(match: re.Match[str]) -> str:
         for index in range(4):
             while script[position].isspace():
                 position += 1
-            value, length = decoder.raw_decode(script[position:])
+            value, position = decoder.raw_decode(script, position)
             arguments.append(value)
-            position += length
             while position < len(script) and script[position].isspace():
                 position += 1
             if index < 3:
@@ -246,4 +247,6 @@ def _table_fragment(match: re.Match[str]) -> str:
 
 def replace_plotly_tables(content: str) -> str:
     """Replace standard to_html single-Table fragments; leave other/custom scripts intact."""
+    if '"table"' not in content and "\\u" not in content:
+        return content
     return _FRAGMENT.sub(_table_fragment, content)

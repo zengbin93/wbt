@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from functools import cached_property
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import polars as pl
 
@@ -121,6 +123,10 @@ class WeightBacktest:
         :raises ValueError: weight_type 不是严格小写的 'ts' 或 'cs'（不自动去除空白或回退）
         """
 
+        if yearly_days <= 0:
+            raise ValueError("yearly_days must be positive")
+        # At most one bounded sequential-read page per table, never exposed directly.
+        self._pages: dict[bool, tuple[str | None, pd.DataFrame | None, dict[str, slice]]] = {}
         # Type dispatch
         if isinstance(data, (str, Path)):
             # File path — delegate entirely to Rust
@@ -136,7 +142,9 @@ class WeightBacktest:
 
                 if isinstance(data, (pl.DataFrame, pl.LazyFrame)):
                     self._dfw = None
-                    arrow_data = polars_to_arrow_bytes(data)
+                    columns = data.collect_schema().names() if isinstance(data, pl.LazyFrame) else data.columns
+                    required = [c for c in ("dt", "symbol", "weight", "price") if c in columns]
+                    arrow_data = polars_to_arrow_bytes(data.select(required))
                     self._inner = PyWeightBacktest.from_arrow(
                         arrow_data, digits, fee_rate, n_jobs, weight_type, yearly_days
                     )
@@ -148,7 +156,7 @@ class WeightBacktest:
             # pd.DataFrame path
             # Required columns, numeric types and nulls are validated in Rust,
             # just like the Polars and file paths.
-            dfw = data.loc[:, data.columns.isin(["dt", "symbol", "weight", "price"])].copy()
+            dfw = data.loc[:, data.columns.isin(["dt", "symbol", "weight", "price"])]
             arrow_data = pandas_to_arrow_bytes(dfw)
             self._inner = PyWeightBacktest.from_arrow(arrow_data, digits, fee_rate, n_jobs, weight_type, yearly_days)
             self._dfw = dfw[["dt", "symbol", "weight", "price"]].astype({"weight": float, "price": float})
@@ -178,6 +186,11 @@ class WeightBacktest:
         """输入数据的独立副本（Polars/文件入口保持返回 None）。"""
         return None if self._dfw is None else self._dfw.copy(deep=True)
 
+    @cached_property
+    def _symbol_totals(self) -> pd.Series:
+        rows = arrow_bytes_to_pd_df(self._inner._symbol_returns())
+        return rows.groupby("symbol")["return"].sum()
+
     def get_top_symbols(self, n: int = 1, kind: str = "profit") -> list[str]:
         """获取回测赚钱/亏钱最多的前n个品种
 
@@ -187,9 +200,10 @@ class WeightBacktest:
         """
         assert kind in ["profit", "loss"], "kind 只能为 'profit' 或 'loss'"
 
-        df = self.daily_return.copy()
-        df.drop(columns=["total"], inplace=True)
-        symbol_return = df.set_index("date").sum(axis=0)
+        symbol_return = self._symbol_totals.reindex(self.symbols, fill_value=0.0)
+        if 0 < n < len(symbol_return) // 4 and symbol_return.is_unique:
+            best = symbol_return.nlargest(n) if kind == "profit" else symbol_return.nsmallest(n)
+            return best.index.tolist()
         symbol_return = symbol_return.sort_values(ascending=kind != "profit")
         return symbol_return.head(n).index.tolist()
 
@@ -245,7 +259,7 @@ class WeightBacktest:
         ==========  ===========  ============  ===========  ============
 
         """
-        return self._map_symbols(arrow_bytes_to_pd_df(self._inner.daily_return()))
+        return arrow_bytes_to_pd_df(self._inner.daily_return())
 
     def yearly_return(self, min_days: int = 120) -> pd.DataFrame:
         """计算每个 symbol 的年度收益（按年单利）
@@ -318,8 +332,8 @@ class WeightBacktest:
         return arrow_bytes_to_pd_df(self._inner.alpha())
 
     def _pivot_daily_return(self, values_col: str) -> pd.DataFrame:
-        df = self.dailys.copy()
-        dfv = pd.pivot_table(df, index="date", columns="symbol", values=values_col)
+        # Engine emits at most one row per symbol/day; no group aggregation needed.
+        dfv = self.dailys.pivot(index="date", columns="symbol", values=values_col)
         if self.weight_type == "ts":
             dfv["total"] = dfv.mean(axis=1)
         elif self.weight_type == "cs":
@@ -330,8 +344,12 @@ class WeightBacktest:
 
     def _compute_stats(self, df: pd.DataFrame, column: str) -> dict:
         stats = daily_performance(df[column].to_numpy(), yearly_days=self.yearly_days)
-        stats["开始日期"] = df["date"].min().strftime("%Y-%m-%d")
-        stats["结束日期"] = df["date"].max().strftime("%Y-%m-%d")
+        if df.empty:
+            bounds = self.stats
+            stats.update({k: bounds[k] for k in ("开始日期", "结束日期")})
+        else:
+            stats["开始日期"] = df["date"].min().strftime("%Y-%m-%d")
+            stats["结束日期"] = df["date"].max().strftime("%Y-%m-%d")
         return stats
 
     @property
@@ -383,6 +401,9 @@ class WeightBacktest:
         kind: str = "多空",
     ) -> dict:
         """分段统计
+
+        省略边界会纳入该侧全部交易与权重（包括首个收益日之前的初始仓位）。
+        显式设置边界时，开仓、平仓均须在闭区间内。展示日期仍以收益日为准。
 
         :param sdt: str | None, 开始日期，支持 "2020-01-01"、"20200101"、pd.Timestamp 格式，None 表示从头开始
         :param edt: str | None, 结束日期，同上格式，None 表示到末尾
@@ -513,7 +534,7 @@ class WeightBacktest:
 
     @property
     def aggregated_pairs(self) -> pd.DataFrame:
-        """聚合去重后的开平记录（按 symbol/开仓时间/平仓时间 聚合，记 count）
+        """聚合去重后的开平记录（按 symbol/开仓时间/平仓时间/方向 聚合，记 count）
 
         columns = ['symbol', '交易方向', '开仓时间', '平仓时间', '开仓价格',
                    '平仓价格', '持仓K线数', '盈亏比例', 'count']
@@ -568,8 +589,28 @@ class WeightBacktest:
             columns = ['date', 'symbol', 'edge', 'return', 'cost', 'n1b',
                         'turnover', 'long_return', 'short_return', ...]
         """
-        df = self.dailys
-        return df[df["symbol"] == symbol].copy()
+        return self._symbol_rows(symbol, pairs=False)
+
+    def _symbol_rows(self, symbol: str, *, pairs: bool) -> pd.DataFrame:
+        next_symbol, cached, positions = self._pages.get(pairs, (None, None, {}))
+        if cached is not None and symbol in positions:
+            return cached.iloc[positions[symbol]].copy()
+
+        sequential = symbol == next_symbol
+        offset, following, data = self._inner._symbol_rows(symbol, pairs, sequential)
+        frame = arrow_bytes_to_pd_df(data)
+        frame.index = pd.RangeIndex(offset, offset + len(frame))
+        if not sequential or frame.empty or frame["symbol"].iat[-1] == symbol:
+            self._pages[pairs] = (following, None, {})
+            return frame
+
+        # Rust pages end on symbol boundaries and contain at most 8192 rows
+        # unless a single symbol is larger (returned directly above).
+        names = frame["symbol"].to_numpy()
+        bounds = np.r_[0, np.flatnonzero(names[1:] != names[:-1]) + 1, len(names)]
+        positions = {names[lo]: slice(lo, hi) for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)}
+        self._pages[pairs] = (following, frame, positions)
+        return frame.iloc[positions[symbol]].copy()
 
     def get_symbol_pairs(self, symbol: str) -> pd.DataFrame:
         """获取某个合约的开平交易记录
@@ -577,9 +618,7 @@ class WeightBacktest:
         :param symbol: str，合约代码
         :return: pd.DataFrame，品种的开平仓交易记录
         """
-        df = self.pairs
-        symbol_col = "标的代码" if "标的代码" in df.columns else "symbol"
-        return df[df[symbol_col] == symbol].copy()
+        return self._symbol_rows(symbol, pairs=True)
 
 
 def backtest(
