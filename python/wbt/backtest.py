@@ -115,7 +115,10 @@ class WeightBacktest:
             2019-01-02 09:05:00  DLi9001       0.25  961.695
             ===================  ========  ========  =======
 
-        :param digits: int, 权重列保留小数位数
+        每个 (symbol, dt) 必须唯一。时间戳保留毫秒、微秒或纳秒精度，Int64 表示 Unix 秒。
+        品种名须避开 date 和 total。价格须非零，价格、权重和费率均须有限。
+
+        :param digits: int, 权重列保留小数位数，范围 0 至 10
         :param fee_rate: float, default 0.0002，单边交易成本，包括手续费与冲击成本
         :param n_jobs: int, default 1，并行计算的线程数
         :param weight_type: str, default 'ts'，持仓权重类别，可选值：'ts'（时序策略）、'cs'（截面策略）
@@ -405,8 +408,8 @@ class WeightBacktest:
         省略边界会纳入该侧全部交易与权重（包括首个收益日之前的初始仓位）。
         显式设置边界时，开仓、平仓均须在闭区间内。展示日期仍以收益日为准。
 
-        :param sdt: str | None, 开始日期，支持 "2020-01-01"、"20200101"、pd.Timestamp 格式，None 表示从头开始
-        :param edt: str | None, 结束日期，同上格式，None 表示到末尾
+        :param sdt: 开始日期，支持 "2020-01-01"、"20200101"、整数 20200101 或 pd.Timestamp，None 表示从头开始
+        :param edt: 结束日期，同上格式，None 表示到末尾
         :param kind: str, "多空" | "多头" | "空头"
         :return: dict, 字段与 :attr:`stats` 同构（含 ``多头占比`` / ``空头占比`` / ``品种数量``）。
             ``多头占比`` / ``空头占比`` 遵循 ``kind`` 单边语义：
@@ -528,7 +531,7 @@ class WeightBacktest:
         - 事件序列: 触发开平仓的事件序列
         - 盈亏比例: 盈亏比例，单位为 BP
         - 持仓数量: 权重量化后的整数计数（真实权重 = 持仓数量 / 10^digits）
-        - 持仓天数: 持仓天数
+        - 持仓天数: 开仓至平仓实际经过的完整 24 小时数
         """
         return arrow_bytes_to_pd_df(self._inner.pairs())
 
@@ -585,9 +588,7 @@ class WeightBacktest:
         """获取某个合约的每日收益率
 
         :param symbol: str，合约代码
-        :return: pd.DataFrame，品种每日收益率，
-            columns = ['date', 'symbol', 'edge', 'return', 'cost', 'n1b',
-                        'turnover', 'long_return', 'short_return', ...]
+        :return: pd.DataFrame，列与索引和从 :attr:`dailys` 筛选同一品种的结果一致。
         """
         return self._symbol_rows(symbol, pairs=False)
 

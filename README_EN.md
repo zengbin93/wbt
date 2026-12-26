@@ -2,6 +2,10 @@
 
 **A position-weighted backtesting engine for quantitative strategies** — a Rust core for speed and determinism, a Python-first API for research.
 
+> **v0.10.0 BREAKING CHANGE** Each `(symbol, dt)` must be unique. The names `date` and `total` are reserved. Recompute segment trade counts, holding days and volatility-adjusted metrics after upgrading. [Migration guide](docs/release_notes/v0.10.0.md)
+>
+> For microsecond or nanosecond timestamps, change `wbt.backtest(df.assign(dt=df.dt.astype("datetime64[ms]")))` to `wbt.backtest(df)`. To filter complete trades from the first return date, change `wb.segment_stats()` to `wb.segment_stats(sdt=wb.stats["开始日期"])`. The default now includes opening positions.
+
 ![wbt backtest report](docs/images/overview.png)
 
 > The figure above is a real report: a 5-symbol, 5-year (2019–2023) mock weight table passed through `WeightBacktest` → `wb.to_result()` → `wbt.plotting`, rendered with zero configuration. The sample is deliberately tuned to a strong profile (Sharpe ≈ 3.4, annualized ≈ 35.7%, max drawdown ≈ 9.0%) so the report is visually readable — the underlying weight signal mixes a lookahead edge with Gaussian noise purely for demo aesthetics, **not** a real strategy.
@@ -45,7 +49,7 @@ The goals:
 
 ### Time, segments and input contracts
 
-- A backtest requires unique `(symbol, dt)` pairs. Timestamps support ms, µs and ns; integers are Unix seconds. Strings use `YYYY-MM-DD HH:MM:SS` with up to nine fractional digits. Rows are sorted within each symbol; timezone-aware timestamps use UTC calendar days. Holding days are elapsed whole 24-hour intervals. `date` and `total` are reserved wide-table names; `symbol` is a valid asset name.
+- A backtest requires unique `(symbol, dt)` pairs. Timestamps support ms, µs and ns. `Int64` values are Unix seconds. Strings use `YYYY-MM-DD HH:MM:SS` with up to nine fractional digits. Rows are sorted within each symbol. Timezone-aware timestamps use UTC calendar days. Holding days are elapsed whole 24-hour intervals. `date` and `total` are reserved wide-table names. `symbol` is a valid asset name.
 - `yearly_days` must be positive; fees, weights and prices must be finite. Zero prices, lot-count overflow and unrepresentable timestamps are rejected. `daily_performance` and `top_drawdowns` reject non-finite returns. Rolling metrics still fill missing returns with zero and require a nonnegative window. Position risk still carries the last non-missing weight forward.
 - `segment_stats()` includes initial positions and trades opened on the first bar; labels still describe return dates. Explicit bounds are inclusive and apply to both trade endpoints. `kind` must be `多空`, `多头` or `空头`. Trade count is closed weight at the configured `digits` precision. Annualization uses unrounded volume.
 - Adjusted snapshot curves use population volatility (`ddof=0`). The curves, history and recent verdicts, and yearly excess returns all use the `target_vol` passed to `to_result` (default 20%). If either leg has annual volatility below `1e-12`, its excess curve is zero and the strategy cannot pass on that basis. Snapshots with no return days have empty curves and fail the verdict. Raw `alpha` is not volatility adjusted.
@@ -114,17 +118,21 @@ The default Rust crate does not enable Python bindings and does not pull in `pyo
 
 ```toml
 [dependencies]
-wbt = "0.4"
+wbt = "0.10"
 ```
+
+Place a `weights.parquet` file matching the input contract below in the working directory.
 
 ```rust
 use wbt::core::{WeightBacktest, WeightType};
 
-let mut wb = WeightBacktest::from_file("weights.parquet", 2, Some(0.0002))?;
-wb.backtest(Some(4), WeightType::TS, 252)?;
-
-if let Some(report) = &wb.report {
-    println!("{:?}", report.stats.annual_trade_count);
+fn main() -> Result<(), wbt::core::errors::WbtError> {
+    let mut wb = WeightBacktest::from_file("weights.parquet", 2, Some(0.0002))?;
+    wb.backtest(Some(4), WeightType::TS, 252)?;
+    if let Some(report) = wb.report() {
+        println!("{}", report.stats.annual_trade_count);
+    }
+    Ok(())
 }
 ```
 
@@ -153,21 +161,6 @@ Every figure below is real output from the same tuned mock weight table (Sharpe 
 | Stats comparison (long / short / long-short) |
 |---|
 | ![stats comparison](docs/images/stats_comparison.png) |
-
-## Quick Start (Rust Developers)
-
-Run tests from repository root:
-
-```bash
-cargo test
-```
-
-Use as dependency:
-
-```toml
-[dependencies]
-wbt = "0.1"
-```
 
 ## Data Contract (Core Idea)
 
@@ -204,11 +197,11 @@ Invalid input raises a Python `ValueError` naming the column (including missing 
 
 ## Standalone Utility Functions
 
-`daily_performance` preserves calculable returns, win rates, volatility and drawdown for cancelling or constant returns. Empty and all-zero inputs retain default metrics. Undefined volatility ratios use 0; zero-drawdown Calmar uses +10/-10/0 according to annual return; a single sample has no regression slope. Drawdowns start at the first cumulative-return point. See the [full conventions and worked examples](docs/daily_performance_degenerate.md).
+`daily_performance` preserves calculable returns, win rates, volatility and drawdown for cancelling or constant returns. Empty and all-zero inputs retain default metrics. Undefined volatility ratios use 0. Zero-drawdown Calmar uses +10/-10/0 according to annual return. A single sample has no regression slope. The peak includes initial capital, so a loss on the first day counts toward drawdown. See the [full conventions and worked examples](docs/daily_performance_degenerate.md).
 
 Beyond the `WeightBacktest` class, wbt exposes several stand-alone helpers at the top level:
 
-- `daily_performance(returns, yearly_days=252)`: full performance metrics on a daily return series (Rust core).
+- `daily_performance(daily_returns, yearly_days=None)` takes a contiguous 1D NumPy `float64` array of daily returns. `None` uses 252 trading days per year.
 - `top_drawdowns(returns, top=10)`: top-N drawdown windows (Rust core). The drawdown peak baseline includes the initial capital: a first-day loss counts as a drawdown from the initial capital and enters the top-N.
 - `calculate_position_risk(frame)`: seven exposure metrics on the sorted union of input timestamps (Rust core): `total_risk` / `long_risk` / `short_risk` / `net_exposure` / `max_single_risk` / `herfindahl` / `long_short_ratio`. Missing weights carry the previous position (initially zero); duplicate (dt, symbol) rows use the last non-missing value in input order; positions persist overnight, an explicit 0 closes a position, leverage is not clipped; the long/short ratio is NaN when short exposure is zero. `herfindahl` is the sum of squared weights, not normalized by total exposure (differs from the conventional HHI when gross leverage ≠ 1). See [position risk](docs/position_risk.md).
 - `rolling_daily_performance(df, ret_col, window=252, min_periods=100, yearly_days=None)`: rolling-window daily performance (Rust core).
@@ -222,7 +215,7 @@ The Rust-backed helpers emit warnings (e.g. short-span fallback in `cal_yearly_d
 
 ## HTML Report Generation
 
-`wbt.generate_backtest_report(df, output_path)` produces a self-contained HTML report (overview, long/short comparison, key-trades tabs). Internally it runs a single `wb.to_result()` pre-processing pass, then delegates to `wbt.plotting`.
+`wbt.generate_backtest_report(df, output_path=None, title="权重回测报告", **kwargs)` takes a weights table and returns the path to an HTML report with overview, long/short comparison and key-trades tabs. The browser loads Bootstrap, icons and fonts over the network.
 
 When you already hold a `WeightBacktest` instance, skip the raw input: `wb.generate_html_report(output_path=None, title="权重回测报告", target_vol=0.20)` builds the same report from the current instance and returns the output path; with `output_path` omitted it writes `backtest_report.html` into the current working directory.
 
@@ -244,9 +237,12 @@ result.to_dict(full=True)          # JSON-safe, for serving the review page over
 
 ## Result Serialization (JSON / MessagePack)
 
-`to_dict()` returns a JSON-safe structure (`NaN` / `Infinity` are coerced to `null`, so `json.dumps(..., allow_nan=False)` never raises). JSON and MessagePack use the same versioned envelope (`format` / `format_version` / `payload`) and both loaders return the payload dict:
+`to_dict()` returns a JSON-safe structure with `NaN` / `Infinity` converted to `null`. JSON and MessagePack use the same versioned envelope (`format` / `format_version` / `full` / `payload`) and both loaders return the payload dict.
 
 ```python
+import wbt
+
+wb = wbt.backtest(wbt.mock_weights(freq="日线"))
 result = wb.to_result()
 result.dump_json("backtest_results.json", full=True)
 json_payload = wbt.load_json("backtest_results.json")
@@ -256,7 +252,7 @@ msgpack_payload = wbt.load_msgpack("backtest_results.msgpack")
 wbt.assert_payload_equal(json_payload, msgpack_payload)  # values and types match recursively
 ```
 
-- JSON has no extra dependency; MessagePack requires `msgpack`: `pip install wbt[msgpack]`.
+- Install MessagePack support with `pip install 'wbt[msgpack]'`. JSON uses the Python standard library.
 - With `full=True`, payloads include both `verdict` (history, yearly) and `verdict_recent` (recent, trailing `recent_days`, default 252 trading days); its actual window, returns, and drawdown are `recent_start_date`, `recent_end_date`, `recent_actual_days`, `recent_abs_return`, `recent_alpha_return`, and `recent_alpha_max_drawdown`. JSON/MessagePack exports now default to `full=True`, preserving review fields without extra arguments; pass `full=False` for base fields only. `to_dict()` still defaults to `full=False`.
 - Non-finite floats are converted to `null` by the shared normalizer; invalid formats, versions, or JSON-value domains are rejected.
 - On the Rust side, `wbt::core::backtest_result_wire::decode_wire` reads MessagePack bytes and returns the payload.

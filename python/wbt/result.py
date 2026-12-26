@@ -562,9 +562,7 @@ class BacktestResult(_ArrayFields):
             out["近1年"] = self.stats
         elif n > 0:
             sdt = pd.Timestamp(self.dates[max(0, n - self.yearly_days)])
-            # 区间过短等异常时降级为仅全样本。segment_stats 的错误在 Rust FFI 边界统一
-            # 转成 PyException（Python Exception 基类），无法收窄到更具体的类型，故这里
-            # 捕获 Exception 但留一行 debug 痕迹，避免真实 bug 被静默成"近1年面板消失"。
+            # 分段统计失败时保留全样本面板，并记录具体的异常和调用栈。
             try:
                 out["近1年"] = self._wb.segment_stats(sdt=sdt, kind="多空")
             except Exception:

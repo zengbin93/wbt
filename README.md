@@ -2,6 +2,10 @@
 
 **面向量化策略的持仓权重回测引擎** —— Rust 提供高性能、可复现的核心计算，Python 提供研究友好的接入接口。
 
+> **v0.10.0 BREAKING CHANGE**　每个 `(symbol, dt)` 必须唯一，`date` 与 `total` 是保留品种名。升级后请重新计算分段交易次数、持仓天数和波动率归一指标。[迁移说明](docs/release_notes/v0.10.0.md)
+>
+> 如果 `dt` 已经是微秒或纳秒时间戳，将 `wbt.backtest(df.assign(dt=df.dt.astype("datetime64[ms]")))` 改为 `wbt.backtest(df)`。如果需要按首个收益日筛选完整交易，将 `wb.segment_stats()` 改为 `wb.segment_stats(sdt=wb.stats["开始日期"])`。默认统计包含初始持仓。
+
 ![wbt 回测报告](docs/images/overview.png)
 
 > 上图是一份真实报告：5 品种、5 年（2019–2023）模拟权重表，经 `WeightBacktest` → `wb.to_result()` → `wbt.plotting` 零配置直接产出。样本刻意调成强表现（夏普 ≈ 3.4、年化 ≈ 35.7%、最大回撤 ≈ 9.0%）以便报告图清晰可读——其权重信号是把前瞻 edge 与高斯噪声混合，**仅用于演示美观，并非真实策略**。
@@ -45,7 +49,7 @@ wbt 建立在一条**统一回测原理**上：给定 `(dt, symbol, weight, pric
 
 ### 时间、分段与输入约束
 
-- 回测中每个 `(symbol, dt)` 必须唯一，`dt` 支持毫秒、微秒、纳秒时间戳，整数为 Unix 秒。字符串使用 `YYYY-MM-DD HH:MM:SS`，可带至多 9 位小数。各品种按时间排序；有时区的时间戳按 UTC 日分桶。`持仓天数` 为实际经过的完整 24 小时数。`date`、`total` 是宽表保留名，`symbol` 可以作为品种名。
+- 回测中每个 `(symbol, dt)` 必须唯一，`dt` 支持毫秒、微秒、纳秒时间戳，`Int64` 表示 Unix 秒。字符串使用 `YYYY-MM-DD HH:MM:SS`，可带至多 9 位小数。各品种按时间排序，有时区的时间戳按 UTC 日分桶。`持仓天数` 为实际经过的完整 24 小时数。`date`、`total` 是宽表保留名，`symbol` 可以作为品种名。
 - `yearly_days` 必须为正，费率、权重和价格须有限；零价格、量化手数溢出、无法无损表示的时间戳会报错。`daily_performance`、`top_drawdowns` 拒绝非有限收益；滚动指标保留缺失收益填零的约定，`window` 不能为负。持仓风险仍沿用最后一个非缺失权重。
 - `segment_stats()` 的默认范围包括初始权重和首日开仓，展示起止日期仍取收益日。显式传入的边界是闭区间，交易的开仓、平仓都须落在区间内。`kind` 只能取 `多空`、`多头`、`空头`。`交易次数` 是按 `digits` 还原的平仓权重，年化前不再预先舍入到两位。
 - 快照归一化曲线按总体标准差（`ddof=0`）缩放。曲线、历史与近期审核、年度超额收益均使用 `to_result(target_vol=...)` 指定的目标波动率（默认 20%）。任一腿年化波动率低于 `1e-12` 时，相关超额曲线置零，审核不能据此通过。没有收益日的快照返回空曲线，审核结果为未通过。原始 `alpha` 不做归一化。
@@ -114,17 +118,21 @@ print(wb.short_stats)
 
 ```toml
 [dependencies]
-wbt = "0.4"
+wbt = "0.10"
 ```
+
+在运行目录准备符合下方输入约定的 `weights.parquet`。
 
 ```rust
 use wbt::core::{WeightBacktest, WeightType};
 
-let mut wb = WeightBacktest::from_file("weights.parquet", 2, Some(0.0002))?;
-wb.backtest(Some(4), WeightType::TS, 252)?;
-
-if let Some(report) = &wb.report {
-    println!("{:?}", report.stats.annual_trade_count);
+fn main() -> Result<(), wbt::core::errors::WbtError> {
+    let mut wb = WeightBacktest::from_file("weights.parquet", 2, Some(0.0002))?;
+    wb.backtest(Some(4), WeightType::TS, 252)?;
+    if let Some(report) = wb.report() {
+        println!("{}", report.stats.annual_trade_count);
+    }
+    Ok(())
 }
 ```
 
@@ -153,21 +161,6 @@ if let Some(report) = &wb.report {
 | 指标对比（多头 / 空头 / 多空） |
 |---|
 | ![指标对比](docs/images/stats_comparison.png) |
-
-## Rust 快速开始
-
-在仓库根目录执行：
-
-```bash
-cargo test
-```
-
-依赖方式：
-
-```toml
-[dependencies]
-wbt = "0.1"
-```
 
 ## 输入数据契约
 
@@ -208,7 +201,7 @@ Python 侧支持输入：
 
 除了 `WeightBacktest` 类，wbt 顶层还导出一组独立工具：
 
-- `daily_performance(returns, yearly_days=252)`：基于日收益序列的完整绩效指标（Rust 核心）。
+- `daily_performance(daily_returns, yearly_days=None)` 接收一维连续的 NumPy `float64` 日收益数组。`None` 按每年 252 个交易日计算。
 - `top_drawdowns(returns, top=10)`：Top-N 回撤窗口（Rust 核心）。回撤峰值基线含初始本金：首日亏损即视为从初始本金开始的回撤，计入 Top-N。
 - `calculate_position_risk(frame)`：基于持仓权重快照在输入时间戳的排序并集上计算 7 个敞口指标（Rust 核心）：`total_risk` / `long_risk` / `short_risk` / `net_exposure` / `max_single_risk` / `herfindahl` / `long_short_ratio`。缺失权重沿用上一期持仓（初始为零）；重复 (dt, symbol) 行按输入顺序取最后一条非缺失值；持仓隔夜持续，显式 0 平仓，杠杆不裁剪；空头敞口为零时多空比为 NaN。`herfindahl` 是权重平方和，未按总敞口归一（总杠杆 ≠ 1 时与惯例 HHI 值不同）。详见 [持仓风险敞口](docs/position_risk.md)。
 - `rolling_daily_performance(df, ret_col, window=252, min_periods=100, yearly_days=None)`：滚动窗口日度绩效（Rust 核心）。
@@ -222,7 +215,7 @@ Rust 端发出的 warning（如 `cal_yearly_days` 跨度不足时回退到 252�
 
 ## HTML 报告生成
 
-`wbt.generate_backtest_report(df, output_path)` 输出一个自包含的 HTML 报告（回测概览、多空对比、关键交易等标签页）。内部仅做一次 `wb.to_result()` 预处理，再交由 `wbt.plotting` 绘图。
+`wbt.generate_backtest_report(df, output_path=None, title="权重回测报告", **kwargs)` 接收权重表，生成含回测概览、多空对比和关键交易的 HTML 文件，返回文件路径。浏览器通过网络加载 Bootstrap、图标和字体。
 
 已有 `WeightBacktest` 实例时可免传原始数据：`wb.generate_html_report(output_path=None, title="权重回测报告", target_vol=0.20)` 基于当前实例生成同样的报告并返回输出路径；`output_path` 缺省时写入当前目录 `backtest_report.html`。
 
@@ -244,9 +237,12 @@ result.to_dict(full=True)          # JSON 安全，供审核页面走 HTTP
 
 ## 结果序列化（JSON / MessagePack）
 
-`to_dict()` 是 JSON 安全结构（`NaN` / `Infinity` 一律转 `null`，可直接 `json.dumps(..., allow_nan=False)`）。JSON 与 MessagePack 都使用相同的带版本 envelope（`format` / `format_version` / `payload`），读回后均返回 payload dict：
+`to_dict()` 返回可直接序列化的结构，`NaN` / `Infinity` 转为 `null`。JSON 与 MessagePack 使用相同的带版本 envelope（`format` / `format_version` / `full` / `payload`），读回后均返回 payload dict。
 
 ```python
+import wbt
+
+wb = wbt.backtest(wbt.mock_weights(freq="日线"))
 result = wb.to_result()
 result.dump_json("backtest_results.json", full=True)
 json_payload = wbt.load_json("backtest_results.json")
@@ -256,7 +252,7 @@ msgpack_payload = wbt.load_msgpack("backtest_results.msgpack")
 wbt.assert_payload_equal(json_payload, msgpack_payload)  # 值与类型递归一致
 ```
 
-- JSON 不需要额外依赖；MessagePack 需要 `msgpack`：`pip install wbt[msgpack]`。
+- 使用 `pip install 'wbt[msgpack]'` 安装 MessagePack 支持。JSON 使用 Python 标准库。
 - `full=True` 的 payload 同时含 `verdict`（history，逐年）和 `verdict_recent`（recent，尾部 `recent_days`，默认 252 个交易日）；recent 的实际窗口、收益和回撤字段分别为 `recent_start_date`、`recent_end_date`、`recent_actual_days`、`recent_abs_return`、`recent_alpha_return`、`recent_alpha_max_drawdown`。当前 JSON/MessagePack 导出默认 `full=True`，直接调用即可保留审核字段；显式传 `full=False` 可仅导出基础字段。`to_dict()` 仍默认 `full=False`。
 - 非有限浮点会在共享规范化入口转为 `null`；格式、版本或 JSON 值域不符会被拒绝。
 - Rust 侧 `wbt::core::backtest_result_wire::decode_wire` 可读取 MessagePack 字节并返回 payload。

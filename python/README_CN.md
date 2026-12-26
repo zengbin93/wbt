@@ -4,6 +4,8 @@ wbt Rust 回测引擎的 Python 接口项目。
 
 [English](README.md)
 
+**0.10.0 BREAKING CHANGE**　回测要求 `(symbol, dt)` 唯一，请保留时间戳原始精度。`wb.segment_stats()` 包括初始持仓。如果要从首个收益日起筛选完整交易，请使用 `wb.segment_stats(sdt=wb.stats["开始日期"])`。升级后请重新计算交易次数、持仓天数和波动率归一指标。[迁移说明](https://github.com/zengbin93/wbt/blob/v0.10.0/docs/release_notes/v0.10.0.md)
+
 ## 开发目标
 
 独立持仓风险度接口：`from wbt import calculate_position_risk`，输入包含
@@ -111,14 +113,15 @@ data 参数支持：
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| dt | datetime-like | K 线结束时间 |
+| dt | 时间戳（ms/µs/ns）、Int64 或字符串 | K 线结束时间，整数表示 Unix 秒，字符串格式为 `YYYY-MM-DD HH:MM:SS`，支持至多 9 位小数 |
 | symbol | str | 标的代码 |
-| weight | float | 目标持仓权重 |
-| price | float | 收益计算价格 |
+| weight | int 或 float | 目标持仓权重 |
+| price | int 或 float | 收益计算价格，须非零 |
 
 说明：
 
-- 输入数据不允许空值。
+- 四列均为必填，品种名须为非空字符串，`date` 和 `total` 是保留名。权重、价格和费率须有限，`yearly_days` 须为正。
+- 引擎对每个品种按时间排序，有时区的时间戳按 UTC 日分桶。持仓天数按实际经过的完整 24 小时计算。
 - 权重仅由 Rust 引擎按 `digits` 做半远离零四舍五入归一化。每个品种的首根 BAR 不生成收益行也不收费；之后的价格收益和同根仓位变动费用均归属该 BAR 所在日期。
 
 ## 核心 API
@@ -133,6 +136,7 @@ from wbt import (
     # 绩效指标（Rust 实现）
     daily_performance,
     top_drawdowns,
+    calculate_position_risk,
     rolling_daily_performance,
     cal_yearly_days,
     # 策略工具（纯 Python）
@@ -151,14 +155,15 @@ from wbt import (
 
 - `WeightBacktest(...)`: 回测主入口。
 - `backtest(...)`: 便捷封装，返回 `WeightBacktest`。
-- `daily_performance(returns, yearly_days=252)`: 基于日收益数组的完整绩效指标。
+- `daily_performance(daily_returns, yearly_days=None)` 接收一维连续的 NumPy `float64` 日收益数组。`None` 按每年 252 个交易日计算。
+- `calculate_position_risk(frame)` 在时间戳并集上计算七个敞口指标。同一品种同一时刻以最后一个非缺失权重为准。
 - `top_drawdowns(returns, top=10)`: Top-N 回撤窗口。
 - `rolling_daily_performance(df, ret_col, window=252, min_periods=100, yearly_days=None)`: 滚动窗口日度绩效。
 - `cal_yearly_days(dts)`: 根据日期序列自动推断年度交易日数。
 - `weights_simple_ensemble(df, weight_cols, method="mean", only_long=False, **kwargs)`: 多策略权重集成（`mean` / `vote` / `sum_clip`）。
-- `cal_trade_price(df, digits=None, windows=(5, 10, 15, 20, 30, 60))`: 按品种生成 TWAP / VWAP 与下根 K 线交易价表。
+- `cal_trade_price(df, digits=None, **kwargs)` 按品种生成 TWAP / VWAP 与下根 K 线交易价表。`windows` 默认为 `(5, 10, 15, 20, 30, 60)`。
 - `log_strategy_info(strategy, df)`: 用 loguru 打印每个品种的权重摘要。
-- `generate_backtest_report(wb, output_path)`: 输出自包含的 HTML 报告。
+- `generate_backtest_report(df, output_path=None, title="权重回测报告", **kwargs)` 接收权重表并返回 HTML 文件路径。已有回测实例时可调用 `wb.generate_html_report()`。浏览器通过网络加载 Bootstrap、图标和字体。
 - `mock_symbol_kline(...)` / `mock_weights(...)`: 快速实验用的模拟数据生成器。
 
 常用 `WeightBacktest` 属性与方法：
@@ -167,7 +172,8 @@ from wbt import (
 - `daily_return`, `long_daily_return`, `short_daily_return`
 - `dailys`, `pairs`
 - `alpha`, `alpha_stats`, `bench_stats`
-- `segment_stats(sdt, edt, kind)`
+- `segment_stats(sdt=None, edt=None, kind="多空")`
+- `to_result(target_vol=0.20)` 让归一化曲线、历史与近期判定、年度超额收益共用目标波动率。
 - `long_alpha_stats`
 - `get_symbol_daily(symbol)`, `get_symbol_pairs(symbol)`
 
@@ -264,11 +270,12 @@ repo-root/
         |   |-- returns.py
         |   |-- risk.py
         |   |-- trades.py
-        |   `-- overview.py
-        `-- report/                  # HTML 报告 + 组合图
+        |   `-- tables.py
+        `-- report/                  # HTML 报告的布局与渲染
             |-- __init__.py
             |-- _generator.py
-            |-- _plot_backtest.py
+            |-- _html_tables.py
+            |-- _plotly_html.py
             `-- html_builder.py
 ```
 

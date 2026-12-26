@@ -36,7 +36,7 @@ pub struct DailyTotals {
     pub date_keys: Vec<i32>,
     /// 组合净日收益：TS 为有效品种均值，CS 为求和；stats、alpha 策略腿与审核共用。
     pub totals: Vec<f64>,
-    /// 每日等权 n1b（基准收益）
+    /// 每日 n1b 聚合值（TS 取有效品种均值，CS 求和）。等权基准见 benchmark_means。
     pub n1b_totals: Vec<f64>,
     pub start_date_key: i32,
     pub end_date_key: i32,
@@ -45,8 +45,8 @@ pub struct DailyTotals {
     pub short_count: u64,
     pub total_weight_rows: u64,
     /// 用于 segment_stats 的每日 long/short/total 权重行计数。
-    /// `weight_count_dates` 是按 YYYYMMDD 升序的稀疏日期数组（覆盖所有出现过权重行的日期，
-    /// 与 `date_keys` 解耦——后者按 symbol-day 聚合，会丢掉每个 symbol 的最后一天）。
+    /// `weight_count_dates` 按 YYYYMMDD 升序覆盖所有出现过权重行的日期。
+    /// `date_keys` 仅覆盖有收益的日期，可能缺少只有首根 BAR 的日期。
     /// 三个 count 向量长度均与 `weight_count_dates` 一致。
     pub weight_count_dates: Vec<i32>,
     pub long_count_per_day: Vec<u64>,
