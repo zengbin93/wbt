@@ -165,6 +165,40 @@ def test_volatility_adjusted_alpha_matches_native_stats(weights):
     assert curve.sum() == pytest.approx(wb.long_alpha_stats["绝对收益"], abs=0.00005)
 
 
+@pytest.mark.parametrize("target_vol,passes", [(0.10, True), (0.20, False)])
+def test_snapshot_target_vol_matches_verdict_yearly_returns_and_exports(target_vol, passes):
+    import msgpack
+
+    i = np.arange(252)
+    returns = np.where(i % 2 == 0, 0.01, -0.01)
+    long = (i % 2 == 0) ^ ((i >= 80) & (i < 124))
+    frame = _frame(
+        weights=np.r_[long, False].astype(float),
+        prices=100 * np.cumprod(np.r_[1, 1 + returns]),
+        dt=pd.date_range("2024-01-01", periods=253),
+    )
+    wb = wbt.WeightBacktest(frame, fee_rate=0)
+    snapshot = wb.to_result() if target_vol == 0.20 else wb.to_result(target_vol=target_vol)
+    alpha = snapshot.curves_voladj["多头超额"]
+    expected_dd = -alpha.drawdown.min()
+    assert snapshot.verdict["is_good"] is passes
+    assert snapshot.verdict["history_alpha_max_drawdown"] == pytest.approx(expected_dd)
+    assert snapshot.verdict_recent["recent_alpha_max_drawdown"] == pytest.approx(expected_dd)
+    assert snapshot.verdict_recent["recent_alpha_return"] == pytest.approx(alpha.daily.sum())
+    assert snapshot.yearly_returns.alpha_returns.tolist() == pytest.approx([alpha.daily.sum()])
+
+    history = wb.is_good_strategy(mode="history", target_vol=target_vol)
+    recent = wb.is_good_strategy(mode="recent", target_vol=target_vol)
+    for payload in [
+        snapshot.to_dict(full=True),
+        json.loads(snapshot.to_json(full=True))["payload"],
+        msgpack.unpackb(snapshot.to_msgpack(full=True), raw=False)["payload"],
+    ]:
+        assert payload["verdict"] == history
+        assert payload["verdict_recent"] == recent
+        assert payload["yearly_returns"]["alpha_returns"] == pytest.approx([alpha.daily.sum()])
+
+
 @pytest.mark.parametrize("constant", [True, False])
 def test_projected_rolling_retains_full_window_welford_results(constant):
     n = 420

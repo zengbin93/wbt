@@ -500,7 +500,7 @@ class BacktestResult(_ArrayFields):
                 "history_alpha_max_drawdown": None,
                 "history_alpha_sharpe": None,
             }
-        return self._wb.is_good_strategy(mode="history")
+        return self._wb.is_good_strategy(mode="history", target_vol=self._target_vol)
 
     @_snapshot_cached_property
     def verdict_recent(self) -> dict:
@@ -522,7 +522,7 @@ class BacktestResult(_ArrayFields):
                 "cond_recent_return_passed": False,
                 "cond_recent_dd_passed": False,
             }
-        return self._wb.is_good_strategy(mode="recent")
+        return self._wb.is_good_strategy(mode="recent", target_vol=self._target_vol)
 
     @_snapshot_cached_property
     def yearly_returns(self) -> YearlyReturns:

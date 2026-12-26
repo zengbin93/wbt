@@ -1,3 +1,4 @@
+use crate::core::errors::WbtError;
 use crate::core::utils::RoundToNthDigit;
 use chrono::{Datelike, NaiveDate};
 
@@ -24,177 +25,112 @@ impl Default for PeriodWinRates {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Period key types — (year, discriminator) pairs that change when a new
-// natural period starts.
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn date_key_to_naive_date(dk: i32) -> NaiveDate {
-    let y = dk / 10000;
-    let m = (dk / 100) % 100;
-    let d = dk % 100;
-    NaiveDate::from_ymd_opt(y, m as u32, d as u32)
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
+// Periods are contiguous runs. Only the yearly rate filters short runs.
+#[derive(Default)]
+struct PeriodCounter {
+    key: (i32, u32),
+    sum: f64,
+    days: i64,
+    min_days: i64,
+    wins: usize,
+    total: usize,
 }
 
-#[inline]
-fn week_key(nd: NaiveDate) -> (i32, u32) {
-    let iw = nd.iso_week();
-    (iw.year(), iw.week())
-}
-
-#[inline]
-fn month_key(nd: NaiveDate) -> (i32, u32) {
-    (nd.year(), nd.month())
-}
-
-#[inline]
-fn quarter_key(nd: NaiveDate) -> (i32, u32) {
-    let q = (nd.month() - 1) / 3 + 1;
-    (nd.year(), q)
-}
-
-#[inline]
-fn year_key(nd: NaiveDate) -> i32 {
-    nd.year()
-}
-
-// ---------------------------------------------------------------------------
-// Generic single-pass accumulator for sorted period data
-// ---------------------------------------------------------------------------
-
-/// Accumulates daily returns into period sums using a running-key approach.
-/// Returns (wins, total) where wins = periods with sum > 0.
-fn period_win_count<K, F>(date_keys: &[i32], returns: &[f64], key_fn: F) -> (usize, usize)
-where
-    K: PartialEq,
-    F: Fn(NaiveDate) -> K,
-{
-    if date_keys.is_empty() {
-        return (0, 0);
+impl PeriodCounter {
+    fn finish_period(&mut self) {
+        if self.days > 0 && self.days >= self.min_days {
+            self.total += 1;
+            self.wins += usize::from(self.sum > 0.0);
+        }
     }
 
-    let mut wins = 0usize;
-    let mut total = 0usize;
-    let mut current_key = key_fn(date_key_to_naive_date(date_keys[0]));
-    let mut period_sum = returns[0];
+    fn push(&mut self, key: (i32, u32), value: f64) {
+        if key != self.key {
+            self.finish_period();
+            self.key = key;
+            self.sum = 0.0;
+            self.days = 0;
+        }
+        self.sum += value;
+        self.days += 1;
+    }
 
-    for i in 1..date_keys.len() {
-        let nd = date_key_to_naive_date(date_keys[i]);
-        let key = key_fn(nd);
-        if key != current_key {
-            total += 1;
-            if period_sum > 0.0 {
-                wins += 1;
-            }
-            current_key = key;
-            period_sum = returns[i];
+    fn rate(mut self) -> f64 {
+        self.finish_period();
+        if self.total == 0 {
+            0.0
         } else {
-            period_sum += returns[i];
+            (self.wins as f64 / self.total as f64).round_to_4_digit()
         }
     }
-    // flush final period
-    total += 1;
-    if period_sum > 0.0 {
-        wins += 1;
-    }
-
-    (wins, total)
 }
 
-// ---------------------------------------------------------------------------
-// Year win rate with min-days filter
-// ---------------------------------------------------------------------------
-
-fn year_win_rate(date_keys: &[i32], returns: &[f64], yearly_days: i64) -> f64 {
-    if date_keys.is_empty() {
-        return 0.0;
-    }
-
-    let min_days = yearly_days / 2;
-
-    // Collect per-year (sum, count) in a single pass
-    let mut wins = 0usize;
-    let mut total = 0usize;
-    let mut current_year = year_key(date_key_to_naive_date(date_keys[0]));
-    let mut period_sum = returns[0];
-    let mut period_count = 1usize;
-
-    let flush = |wins: &mut usize, total: &mut usize, sum: f64, count: usize| {
-        if count as i64 >= min_days {
-            *total += 1;
-            if sum > 0.0 {
-                *wins += 1;
-            }
-        }
-    };
-
-    for i in 1..date_keys.len() {
-        let nd = date_key_to_naive_date(date_keys[i]);
-        let year = year_key(nd);
-        if year != current_year {
-            flush(&mut wins, &mut total, period_sum, period_count);
-            current_year = year;
-            period_sum = returns[i];
-            period_count = 1;
-        } else {
-            period_sum += returns[i];
-            period_count += 1;
-        }
-    }
-    flush(&mut wins, &mut total, period_sum, period_count);
-
-    if total == 0 {
-        return 0.0;
-    }
-    (wins as f64 / total as f64).round_to_4_digit()
-}
-
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
+/// Legacy API: expects sorted dates, substitutes the Unix epoch for invalid
+/// calendar dates, and returns zero rates for misaligned or non-finite inputs.
 pub fn period_win_rates(date_keys: &[i32], returns: &[f64], yearly_days: i64) -> PeriodWinRates {
-    try_period_win_rates(date_keys, returns, yearly_days).unwrap_or_default()
+    calculate::<false>(date_keys, returns, yearly_days).unwrap_or_default()
 }
 
-/// Checked counterpart for callers that need to distinguish malformed inputs
-/// from an empty sample (the legacy API returns zero rates for either).
+/// Requires valid, nondecreasing YYYYMMDD dates (years 1..=9999), aligned
+/// finite returns and positive `yearly_days`. Equal dates are allowed.
 pub fn try_period_win_rates(
     date_keys: &[i32],
     returns: &[f64],
     yearly_days: i64,
-) -> Result<PeriodWinRates, super::errors::WbtError> {
+) -> Result<PeriodWinRates, WbtError> {
+    calculate::<true>(date_keys, returns, yearly_days)
+}
+
+fn calculate<const CHECKED: bool>(
+    date_keys: &[i32],
+    returns: &[f64],
+    yearly_days: i64,
+) -> Result<PeriodWinRates, WbtError> {
     if date_keys.len() != returns.len()
         || yearly_days <= 0
         || returns.iter().any(|v| !v.is_finite())
     {
-        return Err(super::errors::WbtError::InvalidInput(
+        return Err(WbtError::InvalidInput(
             "expected aligned finite returns and positive yearly_days".into(),
         ));
     }
-    if date_keys.is_empty() {
-        return Ok(PeriodWinRates::default());
-    }
 
-    let rate = |wins: usize, total: usize| -> f64 {
-        if total == 0 {
-            0.0
-        } else {
-            (wins as f64 / total as f64).round_to_4_digit()
-        }
+    let mut week = PeriodCounter::default();
+    let mut month = PeriodCounter::default();
+    let mut quarter = PeriodCounter::default();
+    let mut year = PeriodCounter {
+        min_days: yearly_days / 2,
+        ..Default::default()
     };
-
-    let (ww, wt) = period_win_count(date_keys, returns, week_key);
-    let (mw, mt) = period_win_count(date_keys, returns, month_key);
-    let (qw, qt) = period_win_count(date_keys, returns, quarter_key);
-
+    // Parse once for all four rates. The backtest already supplies sorted
+    // keys, so only the checked entry point needs to verify the date contract.
+    for (i, (&key, &value)) in date_keys.iter().zip(returns).enumerate() {
+        let y = key / 10000;
+        let date = NaiveDate::from_ymd_opt(y, (key / 100 % 100) as u32, (key % 100) as u32);
+        if CHECKED {
+            if !(1..=9999).contains(&y) || date.is_none() {
+                return Err(WbtError::InvalidInput(format!(
+                    "invalid YYYYMMDD date at index {i}: {key}"
+                )));
+            }
+            if i > 0 && key < date_keys[i - 1] {
+                return Err(WbtError::InvalidInput(format!(
+                    "date_keys must be nondecreasing: {key} at index {i}"
+                )));
+            }
+        }
+        let date = date.unwrap_or_default(); // legacy fallback: 1970-01-01
+        let iso = date.iso_week();
+        week.push((iso.year(), iso.week()), value);
+        month.push((date.year(), date.month()), value);
+        quarter.push((date.year(), date.month0() / 3), value);
+        year.push((date.year(), 0), value);
+    }
     Ok(PeriodWinRates {
-        week: rate(ww, wt),
-        month: rate(mw, mt),
-        quarter: rate(qw, qt),
-        year: year_win_rate(date_keys, returns, yearly_days),
+        week: week.rate(),
+        month: month.rate(),
+        quarter: quarter.rate(),
+        year: year.rate(),
     })
 }
 
@@ -206,7 +142,68 @@ pub fn try_period_win_rates(
 mod tests {
     use super::*;
 
-    // --- empty input ---
+    #[test]
+    fn checked_dates_must_be_real_and_nondecreasing() {
+        for dates in [
+            [20240102, 20240201, 20240103],
+            [20240228, 20240229, 20240230],
+            [20230229, 20230301, 20230302],
+            [101, 20240101, 20240102],       // year zero
+            [20240101, 20240102, 100000101], // year 10000
+        ] {
+            assert!(matches!(
+                try_period_win_rates(&dates, &[0.01, 0.01, -0.02], 252),
+                Err(WbtError::InvalidInput(_))
+            ));
+        }
+        let rates =
+            try_period_win_rates(&[20240102, 20240103, 20240201], &[0.01, -0.02, 0.01], 252)
+                .unwrap();
+        assert_eq!((rates.week, rates.month), (0.5, 0.5));
+    }
+
+    #[test]
+    fn checked_dates_allow_leap_days_duplicates_and_iso_week_rollover() {
+        let dates = [20201231, 20210101, 20240229, 20240229];
+        let returns = [0.01, -0.02, -0.01, 0.02];
+        let rates = try_period_win_rates(&dates, &returns, 2).unwrap();
+        assert_eq!(rates, period_win_rates(&dates, &returns, 2));
+        assert_eq!(
+            rates,
+            PeriodWinRates {
+                week: 0.5,
+                month: 0.6667,
+                quarter: 0.6667,
+                year: 0.6667
+            }
+        );
+        assert_eq!(
+            try_period_win_rates(&[], &[], 252).unwrap(),
+            PeriodWinRates::default()
+        );
+        assert!(try_period_win_rates(&dates, &returns, 0).is_err());
+        assert!(try_period_win_rates(&[20240101], &[f64::NAN], 252).is_err());
+    }
+
+    #[test]
+    fn legacy_preserves_adjacent_runs_and_epoch_fallback() {
+        let dates = [20240102, 20240201, 20240103];
+        let returns = [0.01, 0.01, -0.02];
+        let rates = period_win_rates(&dates, &returns, 252);
+        assert_eq!((rates.week, rates.month), (0.6667, 0.6667));
+        assert!(try_period_win_rates(&dates, &returns, 252).is_err());
+
+        // The invalid date joins the epoch run, reaching floor(7 / 2) days.
+        let dates = [19700101, 20240230, 19700102];
+        for (value, rate) in [(-0.03, 0.0), (0.01, 1.0)] {
+            let rates = period_win_rates(&dates, &[0.01, value, 0.01], 7);
+            assert_eq!(
+                [rates.week, rates.month, rates.quarter, rates.year],
+                [rate; 4]
+            );
+        }
+    }
+
     #[test]
     fn mismatched_lengths_are_not_indexed() {
         let dates = [20250101, 20250102];

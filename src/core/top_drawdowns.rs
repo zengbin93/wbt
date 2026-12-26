@@ -79,10 +79,18 @@ pub fn top_drawdowns(
     Ok(df)
 }
 
-pub(super) fn drawdown_spans(underwater: &[f64], top: usize) -> Vec<(usize, usize, Option<usize>)> {
+type Span = (usize, usize, Option<usize>);
+
+pub(super) fn drawdown_spans(underwater: &[f64], top: usize) -> Vec<Span> {
+    if top == 0 {
+        return Vec::new();
+    }
+    // Daily performance and snapshots ask for 5 and 10. Keep a sorted prefix
+    // while scanning; for larger requests use linear-time partial selection.
+    let bounded = top <= 16;
     // Each complete negative excursion contributes exactly one valley. Equal
     // depths must retain the first valley, both locally and across excursions.
-    let mut spans = Vec::new();
+    let mut spans: Vec<Span> = Vec::with_capacity(if bounded { top } else { 0 });
     let mut i = 0;
     while i < underwater.len() {
         if underwater[i].is_nan() || underwater[i] == 0.0 {
@@ -91,16 +99,34 @@ pub(super) fn drawdown_spans(underwater: &[f64], top: usize) -> Vec<(usize, usiz
         }
         let peak = i.saturating_sub(1);
         let mut valley = i;
+        let mut depth = underwater[i];
+        i += 1;
         while i < underwater.len() && underwater[i] != 0.0 {
-            if underwater[i] < underwater[valley] {
+            if underwater[i] < depth {
+                depth = underwater[i];
                 valley = i;
             }
             i += 1;
         }
-        spans.push((peak, valley, (i < underwater.len()).then_some(i)));
+        let span = (peak, valley, (i < underwater.len()).then_some(i));
+        i += 1; // Skip the already scanned recovery day.
+        if !bounded {
+            spans.push(span);
+            continue;
+        }
+        if spans.len() == top {
+            if depth >= underwater[spans[top - 1].1] {
+                continue;
+            }
+            spans.pop();
+        }
+        let pos = spans.partition_point(|s| underwater[s.1] <= depth);
+        spans.insert(pos, span);
     }
-    let top = top.min(spans.len());
-    let cmp = |a: &(usize, usize, Option<usize>), b: &(usize, usize, Option<usize>)| {
+    if bounded {
+        return spans;
+    }
+    let cmp = |a: &Span, b: &Span| {
         underwater[a.1]
             .total_cmp(&underwater[b.1])
             .then(a.1.cmp(&b.1))
@@ -117,6 +143,47 @@ pub(super) fn drawdown_spans(underwater: &[f64], top: usize) -> Vec<(usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_drawdowns_keep_only_the_requested_candidates() {
+        let underwater = [-1.0, 0.0, -2.0, 0.0].repeat(20_000);
+        for top in [0, 1, 5, 10, 16] {
+            let spans = drawdown_spans(&underwater, top);
+            assert_eq!(spans.len(), top);
+            assert!(spans.capacity() <= top);
+            for (i, span) in spans.iter().enumerate() {
+                assert_eq!(*span, (4 * i + 1, 4 * i + 2, Some(4 * i + 3)));
+            }
+        }
+    }
+
+    #[test]
+    fn drawdown_selection_matches_stable_full_sort() {
+        // Repeated minima, tied depths, an initial loss and an unrecovered tail.
+        let mut underwater = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..257 {
+            let start = underwater.len();
+            let depth = -((i * 37 % 19 + 1) as f64);
+            underwater.extend([depth / 2.0, depth, depth]);
+            let recovery = (i < 256).then_some(underwater.len());
+            if recovery.is_some() {
+                underwater.push(0.0);
+            }
+            expected.push((start.saturating_sub(1), start + 1, recovery));
+        }
+        expected.sort_by(|a, b| underwater[a.1].total_cmp(&underwater[b.1]));
+        for top in [0, 1, 5, 10, 16, 17, 100, usize::MAX] {
+            assert_eq!(
+                drawdown_spans(&underwater, top),
+                expected[..top.min(expected.len())]
+            );
+        }
+        assert_eq!(
+            drawdown_spans(&[-1.0, -1.0, 0.0, -2.0], 2),
+            [(2, 3, None), (0, 0, Some(2))]
+        );
+    }
 
     #[test]
     fn top_drawdowns_matches_rs_czsc_fixture() {

@@ -41,7 +41,7 @@ pub struct WeightBacktest {
     pairs_cache: Option<DataFrame>,
     /// 聚合开平记录缓存（aggregated_pairs / key_trades 共用，避免重复聚合）
     agg_pairs_cache: Option<Vec<key_trades::AggRow>>,
-    holding_segments: Option<Vec<key_trades::AggRow>>,
+    holding_segments: Option<key_trades::HoldingSegments>,
     direction_returns: (Vec<f64>, Vec<f64>),
     pair_runs: Vec<std::ops::Range<usize>>,
     weight_prefix: Vec<[u64; 3]>,
@@ -471,8 +471,8 @@ impl WeightBacktest {
         let agg = self.agg_pairs_cache.as_ref().unwrap();
         let segments = self
             .holding_segments
-            .get_or_insert_with(|| key_trades::merge_holding_segments(agg));
-        Ok(Some(key_trades::segments_to_df(soa, segments, top)?))
+            .get_or_insert_with(|| key_trades::index_holding_segments(agg));
+        Ok(Some(key_trades::segments_to_df(soa, agg, segments, top)?))
     }
 
     /// 按需构建年度收益长表：`[year, symbol, return]`
