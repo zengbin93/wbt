@@ -97,9 +97,14 @@ jobs:
             python: "3.13"
           - os: windows-latest
             python: "3.13"
+            # rustc 1.101.0 ICEs in numpy 0.28 on MSVC in release mode.
+            # Keep in sync with release.yml until stable builds the extension again.
+            rust: "1.100.1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.rust || 'stable' }}
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: "false"
