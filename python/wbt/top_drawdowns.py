@@ -17,9 +17,9 @@ from wbt._wbt import top_drawdowns as _top_drawdowns
 def top_drawdowns(returns: pd.Series, top: int = 10) -> pd.DataFrame:
     """Identify the top-N drawdown windows in a daily-return series.
 
-    :param returns: pandas Series indexed by date, holding daily
-        period-over-period returns (not cumulative). Index dtype must
-        be convertible to datetime.
+    :param returns: chronological pandas Series of finite daily ``float64``
+        returns, indexed by dates or timestamps. Convert string indices with
+        ``pd.to_datetime`` before calling.
     :param top: maximum number of drawdowns to return; the actual row
         count may be smaller if the underwater curve flattens out
         before ``top`` drawdowns are extracted.

@@ -341,7 +341,7 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 
 /// 把 `aggregate_pairs` 的结果按真实持仓段进一步合并，用于 `key_trades` 选榜。
 ///
-/// `aggregate_pairs` 仅按 `(symbol, open_dt, close_dt)` 精确聚合，无法合并 LIFO 撮合
+/// `aggregate_pairs` 仅按 `(symbol, open_dt, close_dt, dir)` 精确聚合，无法合并 LIFO 撮合
 /// 对同一段持仓的拆分：一次开仓分批平仓（同 `open_dt`、不同 `close_dt`）、分批开仓一次
 /// 平仓（不同 `open_dt`、同 `close_dt`）。本函数按 `(sym_id, dir)` 分组，对 `open_dt`
 /// 或 `close_dt` 任一相同的记录用并查集做传递合并（覆盖 A-B 同开、B-C 同平的链式合并）；

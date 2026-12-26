@@ -4,6 +4,8 @@ Python API for the wbt Rust backtesting engine.
 
 [中文文档](README_CN.md)
 
+**0.10.0 BREAKING CHANGE** Each `(symbol, dt)` must be unique. Keep the original timestamp precision. `wb.segment_stats()` includes initial positions. Use `wb.segment_stats(sdt=wb.stats["开始日期"])` to count complete trades from the first return date. Recompute trade counts, holding days and volatility-adjusted results. [Migration guide](https://github.com/zengbin93/wbt/blob/v0.10.0/docs/release_notes/v0.10.0.md)
+
 ## Development Objectives
 
 This Python subproject aims to provide a practical research-facing interface for weight-based backtesting while keeping the heavy computation in Rust.
@@ -113,14 +115,15 @@ Required columns:
 
 | Column | Type | Meaning |
 |---|---|---|
-| dt | datetime-like | Bar end time |
+| dt | timestamp (ms/µs/ns), Int64 or string | Bar end time, Unix seconds or `YYYY-MM-DD HH:MM:SS` with up to 9 fractional digits |
 | symbol | str | Instrument code |
-| weight | float | Target position weight |
-| price | float | Price used for return calculation |
+| weight | int or float | Target position weight |
+| price | int or float | Nonzero price used for return calculation |
 
 Notes:
 
-- Null values are not allowed.
+- All four columns must be present and non-null. Use nonempty symbol names and reserve `date` and `total` for the output. Weights, prices and fees must be finite. `yearly_days` must be positive.
+- The engine sorts each symbol by timestamp, groups timezone-aware timestamps by UTC day and counts elapsed 24-hour intervals as holding days.
 - Weight normalization is performed once by the Rust engine using `digits` and half-away-from-zero rounding. The first BAR of each symbol is excluded from return rows and fees; later price returns and same-BAR position-change costs belong to that BAR's date.
 
 ## Main API Surface
@@ -135,6 +138,7 @@ from wbt import (
     # Performance metrics (Rust-backed)
     daily_performance,
     top_drawdowns,
+    calculate_position_risk,
     rolling_daily_performance,
     cal_yearly_days,
     # Strategy utilities (pure Python)
@@ -153,14 +157,15 @@ Primary class and helpers:
 
 - `WeightBacktest(...)`: main backtest engine entry.
 - `backtest(...)`: convenience wrapper returning a `WeightBacktest`.
-- `daily_performance(returns, yearly_days=252)`: standalone metric utility on a daily-return array.
+- `daily_performance(daily_returns, yearly_days=None)` takes a contiguous 1D NumPy `float64` array. `None` uses 252 trading days per year.
+- `calculate_position_risk(frame)` calculates seven exposure metrics on the union of input timestamps. For duplicate updates, the last nonmissing weight wins.
 - `top_drawdowns(returns, top=10)`: top-N drawdown windows.
 - `rolling_daily_performance(df, ret_col, window=252, min_periods=100, yearly_days=None)`: rolling-window daily performance.
 - `cal_yearly_days(dts)`: infer yearly trading-day count from a date series.
 - `weights_simple_ensemble(df, weight_cols, method="mean", only_long=False, **kwargs)`: ensemble multiple strategy weights (`mean` / `vote` / `sum_clip`).
-- `cal_trade_price(df, digits=None, windows=(5, 10, 15, 20, 30, 60))`: TWAP / VWAP and next-bar trade-price table grouped by symbol.
+- `cal_trade_price(df, digits=None, **kwargs)` calculates TWAP, VWAP and next-bar prices per symbol. The default `windows` are `(5, 10, 15, 20, 30, 60)`.
 - `log_strategy_info(strategy, df)`: pretty-print per-symbol weight summaries via loguru.
-- `generate_backtest_report(wb, output_path)`: render a self-contained HTML report.
+- `generate_backtest_report(df, output_path=None, title="权重回测报告", **kwargs)` takes a weights table and returns the HTML file path. For an existing backtest use `wb.generate_html_report()`. The browser loads Bootstrap, icons and fonts over the network.
 - `mock_symbol_kline(...)` / `mock_weights(...)`: generators for quick experiments.
 
 Core `WeightBacktest` properties and methods:
@@ -170,7 +175,8 @@ Core `WeightBacktest` properties and methods:
 - `dailys`, `pairs`
 - `alpha`, `alpha_stats`, `bench_stats`
   `alpha['策略']` equals `daily_return.total` (TS mean / CS sum); the benchmark remains an equal-weight mean. Review yearly/recent absolute returns sum the same portfolio daily returns.
-- `segment_stats(sdt, edt, kind)`
+- `segment_stats(sdt=None, edt=None, kind="多空")`
+- `to_result(target_vol=0.20)` applies the same target to volatility-adjusted curves, both strategy verdicts and yearly excess returns.
 - `long_alpha_stats`
 - `get_symbol_daily(symbol)`, `get_symbol_pairs(symbol)`
 
@@ -268,11 +274,12 @@ repo-root/
         |   |-- returns.py
         |   |-- risk.py
         |   |-- trades.py
-        |   `-- overview.py
-        `-- report/                  # HTML report + composite charts
+        |   `-- tables.py
+        `-- report/                  # HTML report layout and rendering
             |-- __init__.py
             |-- _generator.py
-            |-- _plot_backtest.py
+            |-- _html_tables.py
+            |-- _plotly_html.py
             `-- html_builder.py
 ```
 
