@@ -166,25 +166,38 @@ def test_volatility_adjusted_alpha_matches_native_stats(weights):
 
 
 @pytest.mark.parametrize("target_vol,passes", [(0.10, True), (0.20, False)])
-def test_snapshot_target_vol_matches_verdict_yearly_returns_and_exports(target_vol, passes):
+@pytest.mark.parametrize("prefix", [0, 60])
+def test_snapshot_target_vol_matches_verdict_yearly_returns_and_exports(target_vol, passes, prefix):
     import msgpack
 
-    i = np.arange(252)
+    # Optionally prepend the minimum history window, with a deeper dip than
+    # the recent window. Both windows use the same full-sample scale.
+    i = np.arange(-prefix, 252)
     returns = np.where(i % 2 == 0, 0.01, -0.01)
-    long = (i % 2 == 0) ^ ((i >= 80) & (i < 124))
+    long = (i % 2 == 0) ^ ((i < -8) | ((i >= 80) & (i < 124)))
     frame = _frame(
         weights=np.r_[long, False].astype(float),
         prices=100 * np.cumprod(np.r_[1, 1 + returns]),
-        dt=pd.date_range("2024-01-01", periods=253),
+        dt=pd.date_range("2024-01-01", periods=len(i) + 1),
     )
     wb = wbt.WeightBacktest(frame, fee_rate=0)
     snapshot = wb.to_result() if target_vol == 0.20 else wb.to_result(target_vol=target_vol)
+    for leg in ("多头", "基准"):
+        annual_vol = np.std(snapshot.curves_voladj[leg].daily) * np.sqrt(snapshot.yearly_days)
+        assert annual_vol == pytest.approx(target_vol)
     alpha = snapshot.curves_voladj["多头超额"]
     expected_dd = -alpha.drawdown.min()
     assert snapshot.verdict["is_good"] is passes
     assert snapshot.verdict["history_alpha_max_drawdown"] == pytest.approx(expected_dd)
-    assert snapshot.verdict_recent["recent_alpha_max_drawdown"] == pytest.approx(expected_dd)
-    assert snapshot.verdict_recent["recent_alpha_return"] == pytest.approx(alpha.daily.sum())
+    recent_cum = np.r_[0, alpha.daily[-252:].cumsum()]
+    recent_dd = (np.maximum.accumulate(recent_cum) - recent_cum).max()
+    assert snapshot.verdict_recent["recent_alpha_max_drawdown"] == pytest.approx(recent_dd)
+    assert snapshot.verdict_recent["recent_alpha_return"] == pytest.approx(recent_cum[-1])
+    assert snapshot.verdict_recent["cond_recent_dd_passed"] is bool(prefix)
+    if prefix:
+        assert snapshot.verdict_recent["history_alpha_max_drawdown_excl_recent"] == pytest.approx(
+            -alpha.drawdown[:prefix].min()
+        )
     assert snapshot.yearly_returns.alpha_returns.tolist() == pytest.approx([alpha.daily.sum()])
 
     history = wb.is_good_strategy(mode="history", target_vol=target_vol)

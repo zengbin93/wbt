@@ -120,7 +120,13 @@ pub(super) fn drawdown_spans(underwater: &[f64], top: usize) -> Vec<Span> {
             }
             spans.pop();
         }
-        let pos = spans.partition_point(|s| underwater[s.1] <= depth);
+        // A new record goes straight to the front. Equal records must still
+        // follow earlier valleys, so only bypass the search for a strict low.
+        let pos = if spans.first().is_some_and(|s| depth < underwater[s.1]) {
+            0
+        } else {
+            spans.partition_point(|s| underwater[s.1] <= depth)
+        };
         spans.insert(pos, span);
     }
     if bounded {
@@ -154,6 +160,22 @@ mod tests {
             for (i, span) in spans.iter().enumerate() {
                 assert_eq!(*span, (4 * i + 1, 4 * i + 2, Some(4 * i + 3)));
             }
+        }
+    }
+
+    #[test]
+    fn successive_record_lows_preserve_the_first_valley_of_each_tie() {
+        let mut underwater = Vec::new();
+        for i in 1..=100 {
+            let depth = -(i as f64) / 1e6;
+            underwater.extend([depth, 0.0, depth, 0.0]);
+        }
+        for top in [1, 5, 16] {
+            let spans = drawdown_spans(&underwater, top);
+            assert!(spans.capacity() <= top);
+            let valleys: Vec<_> = spans.iter().map(|s| s.1).collect();
+            let expected: Vec<_> = (0..top).map(|i| 4 * (99 - i / 2) + 2 * (i % 2)).collect();
+            assert_eq!(valleys, expected);
         }
     }
 
